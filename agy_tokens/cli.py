@@ -15,6 +15,7 @@ from agy_tokens import __version__
 from agy_tokens.config import AppConfig, load_config, resolve_pricing_path
 from agy_tokens.db import open_db
 from agy_tokens.exceptions import DomainError, ValidationError
+from agy_tokens.plugin import install_plugin, uninstall_plugin
 from agy_tokens.pricing import (
     BUNDLED_RATES,
     CostBreakdown,
@@ -66,7 +67,13 @@ pricing_app = typer.Typer(
     help="Inspect or refresh API pricing rates used for cost estimates.",
     rich_markup_mode="rich",
 )
+plugin_app = typer.Typer(
+    name="plugin",
+    help="Install or uninstall the Antigravity plugin bundle.",
+    rich_markup_mode="rich",
+)
 app.add_typer(pricing_app, name="pricing")
+app.add_typer(plugin_app, name="plugin")
 
 _stdout_console = Console()
 _stderr_console = Console(stderr=True)
@@ -1032,6 +1039,7 @@ def info(
                     "latest_at": db_info.latest_at,
                     "hooks_file": str(db_info.hooks_file),
                     "hook_configured": db_info.hook_configured,
+                    "hook_warning": db_info.hook_warning,
                     "pricing": pricing.metadata_dict(),
                     "quota": {
                         "cycles": db_info.quota_cycles,
@@ -1055,11 +1063,12 @@ def _run_pricing_show(
     *,
     show_all: bool,
     db: Path | None,
+    pricing: Path | None = None,
     fmt: OutputFormat,
 ) -> None:
     if fmt == "csv":
         raise ValidationError("`pricing show` supports `--format table` or `--format json`.")
-    cfg = load_config(db_override=db)
+    cfg = load_config(db_override=db, pricing_override=pricing)
     catalog = load_pricing_catalog(cfg.pricing_path)
 
     db_models: list[tuple[str, ModelRate | None]] = []
@@ -1123,10 +1132,11 @@ def pricing_show(
         False
     ),
     db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    pricing: Annotated[Path | None, typer.Option("--pricing", help="Override pricing.json path.")] = None,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Show active API pricing rates and local DB model mappings."""
-    _run_guarded(lambda: _run_pricing_show(show_all=show_all, db=db, fmt=fmt))
+    _run_guarded(lambda: _run_pricing_show(show_all=show_all, db=db, pricing=pricing, fmt=fmt))
 
 
 @pricing_app.command("update")
@@ -1135,12 +1145,13 @@ def pricing_update(
         PricingSource,
         typer.Option("--source", "-s", help="Pricing feed to fetch: openrouter or litellm."),
     ] = "openrouter",
+    pricing: Annotated[Path | None, typer.Option("--pricing", help="Override pricing.json path.")] = None,
     timeout: Annotated[float, typer.Option("--timeout", help="HTTP timeout in seconds.")] = 15.0,
 ) -> None:
     """Fetch current API pricing rates on demand and save them locally (preserving overrides)."""
 
     def _exec() -> None:
-        cfg = load_config()
+        cfg = load_config(pricing_override=pricing)
         target = resolve_pricing_path(cfg)
         report = update_pricing_cache(target, source=source, timeout_seconds=timeout)
         _stderr_console.print(
@@ -1148,6 +1159,65 @@ def pricing_update(
             f"{report.rates_fetched} rates ({report.rates_changed} changed, "
             f"{report.overrides_preserved} override(s) preserved) → [dim]{escape(str(report.pricing_path))}[/dim]",
         )
+
+    _run_guarded(_exec)
+
+
+@plugin_app.command("install")
+def plugin_install(
+    source: Annotated[
+        Path | None,
+        typer.Option("--source", "-s", help="Path to the agy-tokens repo directory (defaults to editable checkout)."),
+    ] = None,
+    target: Annotated[
+        Path | None,
+        typer.Option(
+            "--target", "-t", help="Override install directory (default: ~/.gemini/config/plugins/agy-tokens)."
+        ),
+    ] = None,
+) -> None:
+    """Copy-install the Antigravity plugin bundle (auto-configuring .cmd launchers on Windows)."""
+
+    def _exec() -> None:
+        cfg = load_config()
+        res = install_plugin(cfg, source_dir=source, target_dir=target)
+        verb = "Updated" if res.replaced else "Installed"
+        _stderr_console.print(
+            f"[green]{verb} plugin[/green] ({res.platform_mode}) → [dim]{escape(str(res.target_dir))}[/dim]",
+        )
+        _stderr_console.print(
+            "[dim]Refresh or restart Antigravity App if the plugin does not appear immediately.[/dim]",
+        )
+
+    _run_guarded(_exec)
+
+
+@plugin_app.command("uninstall")
+def plugin_uninstall(
+    target: Annotated[
+        Path | None,
+        typer.Option("--target", "-t", help="Override installed plugin directory."),
+    ] = None,
+    purge_data: Annotated[
+        bool,
+        typer.Option("--purge-data", help="Also delete usage.db (and WAL sidecars) and pricing.json."),
+    ] = False,
+) -> None:
+    """Remove the installed Antigravity plugin directory (keeps usage data unless --purge-data)."""
+
+    def _exec() -> None:
+        cfg = load_config()
+        res = uninstall_plugin(cfg, target_dir=target, purge_data=purge_data)
+        if res.removed_plugin:
+            _stderr_console.print(f"[green]Removed plugin[/green] from [dim]{escape(str(res.target_dir))}[/dim]")
+        else:
+            _stderr_console.print(f"[yellow]Plugin directory not found:[/yellow] {escape(str(res.target_dir))}")
+        if res.removed_data_paths:
+            removed_list = ", ".join(escape(str(p)) for p in res.removed_data_paths)
+            _stderr_console.print(f"[green]Purged data:[/green] {removed_list}")
+        elif res.kept_data_paths:
+            kept_list = ", ".join(escape(str(p)) for p in res.kept_data_paths)
+            _stderr_console.print(f"[dim]Kept usage data ({kept_list}). Pass --purge-data to delete it.[/dim]")
 
     _run_guarded(_exec)
 

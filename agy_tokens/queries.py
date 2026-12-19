@@ -1,7 +1,9 @@
 """SQLite aggregation queries for daily, model, project, and conversation reports."""
 
 import json
+import os
 import sqlite3
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
@@ -66,6 +68,7 @@ class QueryFilter:
     since: date | None = None
     until: date | None = None
     project: str | None = None
+    project_id: str | None = None
     model: str | None = None
     exact_match: bool = False
 
@@ -170,6 +173,7 @@ class DbInfo:
     latest_at: str | None
     hooks_file: Path
     hook_configured: bool
+    hook_warning: str | None = None
     quota_cycles: int = 0
     quota_snapshots: int = 0
     quota_poll_status: QuotaPollStatus = field(default_factory=QuotaPollStatus)
@@ -238,7 +242,8 @@ class QuotaOverview:
     active_burndown: tuple[QuotaBurndownPoint, ...]
 
 
-def _effective_project_id_expr(conv_alias: str = "c") -> str:
+def effective_project_id_expr(conv_alias: str = "c") -> str:
+    """Return SQL expression resolving a conversation's effective project ID."""
     return f"COALESCE({conv_alias}.project_id, '{UNKNOWN_PROJECT_ID}')"
 
 
@@ -274,10 +279,14 @@ def _build_where(flt: QueryFilter) -> tuple[str, list[object]]:
         else:
             clauses.append(r"LOWER(i.model) LIKE ? ESCAPE '\'")
             params.append(f"%{_escape_like(needle)}%")
+    if flt.project_id and flt.project_id.strip():
+        pid_expr = effective_project_id_expr("c")
+        clauses.append(f"LOWER({pid_expr}) = ?")
+        params.append(flt.project_id.strip().lower())
     if flt.project and flt.project.strip():
         needle = flt.project.strip().lower()
         pname_expr = effective_project_name_expr("c", "p")
-        pid_expr = _effective_project_id_expr("c")
+        pid_expr = effective_project_id_expr("c")
         if flt.exact_match:
             clauses.append(f"(LOWER({pid_expr}) = ? OR LOWER({pname_expr}) = ?)")
             params.extend([needle, needle])
@@ -438,7 +447,7 @@ def query_by_project(
     """Aggregate token usage and exact per-model API cost grouped by Antigravity project."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
-    pid_expr = _effective_project_id_expr("c")
+    pid_expr = effective_project_id_expr("c")
     pname_expr = effective_project_name_expr("c", "p")
     sql = f"""
         SELECT {pid_expr} AS project_id,
@@ -651,7 +660,7 @@ def query_summary(
     """Compute top-level dashboard totals alongside top models, projects, and estimated API cost."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
-    pid_expr = _effective_project_id_expr("c")
+    pid_expr = effective_project_id_expr("c")
     sql = f"""
         SELECT COUNT(*) AS calls,
                COALESCE(SUM(i.uncached_input_tokens), 0) AS uncached_input,
@@ -936,15 +945,15 @@ def query_conversation_detail(
 _HOOK_COMMAND_MARKERS = ("agy-tokens", "run-hook.sh", "run-hook.cmd")
 
 
-def _has_agy_stop_hook(hooks_file: Path) -> bool:
+def _find_agy_stop_hook_command(hooks_file: Path) -> str | None:
     if not hooks_file.is_file():
-        return False
+        return None
     try:
         data = json.loads(hooks_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
+        return None
     if not isinstance(data, dict):
-        return False
+        return None
     for hook_cfg in data.values():
         if not isinstance(hook_cfg, dict) or hook_cfg.get("enabled") is False:
             continue
@@ -955,8 +964,8 @@ def _has_agy_stop_hook(hooks_file: Path) -> bool:
             if isinstance(handler, dict):
                 cmd = handler.get("command")
                 if isinstance(cmd, str) and any(marker in cmd for marker in _HOOK_COMMAND_MARKERS):
-                    return True
-    return False
+                    return cmd.strip()
+    return None
 
 
 def _discover_plugin_hooks_files(config_dir: Path) -> list[Path]:
@@ -992,12 +1001,38 @@ def _discover_plugin_hooks_files(config_dir: Path) -> list[Path]:
     return candidates
 
 
-def _find_configured_hook_file(hooks_file: Path) -> Path | None:
-    if _has_agy_stop_hook(hooks_file):
-        return hooks_file
+def _inspect_hook_warning(hooks_file: Path, command: str, *, platform_name: str | None = None) -> str | None:
+    active_platform = platform_name if platform_name is not None else sys.platform
+    if active_platform == "win32" and "run-hook.sh" in command.lower():
+        return "uses POSIX run-hook.sh on Windows; run `agy-tokens plugin install` to configure .cmd"
+
+    expanded_cmd = command.replace("${PLUGIN_ROOT}", str(hooks_file.parent))
+    if expanded_cmd.lower().startswith(("bash ", "sh ", "cmd ")):
+        return None
+
+    looks_like_path = (
+        "/" in expanded_cmd or "\\" in expanded_cmd or expanded_cmd.lower().endswith((".sh", ".cmd", ".bat"))
+    )
+    if not looks_like_path:
+        return None
+
+    candidate = Path(expanded_cmd.replace("\\", os.sep)).expanduser()
+    script_path = candidate if candidate.is_absolute() else (hooks_file.parent / candidate)
+    if not script_path.is_file():
+        return f"hook script not found: {script_path}"
+    if active_platform != "win32" and not os.access(script_path, os.X_OK):
+        return f"hook script is not executable: {script_path}"
+    return None
+
+
+def _find_configured_hook(hooks_file: Path) -> tuple[Path, str] | None:
+    cmd = _find_agy_stop_hook_command(hooks_file)
+    if cmd is not None:
+        return hooks_file, cmd
     for candidate in _discover_plugin_hooks_files(hooks_file.parent):
-        if _has_agy_stop_hook(candidate):
-            return candidate
+        plugin_cmd = _find_agy_stop_hook_command(candidate)
+        if plugin_cmd is not None:
+            return candidate, plugin_cmd
     return None
 
 
@@ -1013,9 +1048,10 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
     """Inspect database statistics and Stop hook configuration (global or plugin)."""
     db_exists = db_path.is_file()
     db_size = db_path.stat().st_size if db_exists else 0
-    matched_hook = _find_configured_hook_file(hooks_file)
-    hook_ok = matched_hook is not None
-    effective_hooks_file = matched_hook if matched_hook is not None else hooks_file
+    matched = _find_configured_hook(hooks_file)
+    hook_ok = matched is not None
+    effective_hooks_file = matched[0] if matched is not None else hooks_file
+    hook_warning = _inspect_hook_warning(matched[0], matched[1]) if matched is not None else None
 
     if conn is None:
         return DbInfo(
@@ -1030,6 +1066,7 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
             latest_at=None,
             hooks_file=effective_hooks_file,
             hook_configured=hook_ok,
+            hook_warning=hook_warning,
         )
 
     inv_row = conn.execute(
@@ -1064,6 +1101,7 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
         latest_at=str(inv_row["latest"]) if inv_row["latest"] else None,
         hooks_file=effective_hooks_file,
         hook_configured=hook_ok,
+        hook_warning=hook_warning,
         quota_cycles=quota_cycles,
         quota_snapshots=quota_snapshots,
         quota_poll_status=quota_poll_status,

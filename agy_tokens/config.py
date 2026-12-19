@@ -92,8 +92,8 @@ def default_data_dir() -> Path:
 
 
 def resolve_pricing_path(config: AppConfig) -> Path:
-    """Return the configured pricing JSON path, defaulting to `<default_data_dir()>/pricing.json`."""
-    return config.pricing_path if config.pricing_path is not None else default_data_dir() / DEFAULT_PRICING_FILENAME
+    """Return the configured pricing JSON path, defaulting to `<db_path.parent>/pricing.json`."""
+    return config.pricing_path if config.pricing_path is not None else config.db_path.parent / DEFAULT_PRICING_FILENAME
 
 
 def load_config(
@@ -113,7 +113,7 @@ def load_config(
     pricing_path = (
         pricing_override.expanduser()
         if pricing_override is not None
-        else _env_path("AGY_TOKENS_PRICING", data_dir / DEFAULT_PRICING_FILENAME)
+        else _env_path("AGY_TOKENS_PRICING", db_path.parent / DEFAULT_PRICING_FILENAME)
     )
     projects_dir = _env_path("AGY_PROJECTS_DIR", home / DEFAULT_PROJECTS_REL)
     hooks_file = _env_path("AGY_HOOKS_FILE", home / DEFAULT_HOOKS_REL)

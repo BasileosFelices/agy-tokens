@@ -27,9 +27,21 @@ This installs three commands into `~/.local/bin` (`%USERPROFILE%\.local\bin` on 
 
 ### 2. Register the Antigravity plugin
 
-Choose **one** of these two options:
+* **Recommended — Install via `agy-tokens plugin install` (macOS, Linux, Windows):**
 
-* **Option A — Register directly from your git clone (recommended for dev/versioning):**
+  ```bash
+  agy-tokens plugin install
+  ```
+
+  This copies the plugin bundle into `~/.gemini/config/plugins/agy-tokens/` without modifying your git clone. On native Windows, it automatically configures `hooks.json` and `mcp_config.json` in the installed copy to use the bundled `.cmd` launchers.
+
+  To remove it later (keeping `usage.db` and `pricing.json` unless you pass `--purge-data`):
+
+  ```bash
+  agy-tokens plugin uninstall
+  ```
+
+* **Alternative — Register directly from your git clone (POSIX dev/versioning):**
   Add `"agy-tokens"` to `~/.gemini/config/plugins.json`:
 
   ```json
@@ -43,47 +55,7 @@ Choose **one** of these two options:
   }
   ```
 
-* **Option B — Copy-install via Antigravity CLI:**
-
-  ```bash
-  agy plugin validate --strict ~/projects/agy-tokens
-  agy plugin install ~/projects/agy-tokens
-  ```
-
 > **Note:** If the newly registered plugin does not appear immediately in the Antigravity desktop UI, refresh or restart the Antigravity App once. Both the `Stop` hook and the MCP App server toggle on/off together with the plugin.
-
-#### Windows Setup
-
-The default `hooks.json` and `mcp_config.json` target the POSIX `.sh` launchers (`run-hook.sh` / `run-mcp.sh`). On native Windows, switch them to the bundled `.cmd` launchers:
-
-* **`hooks.json`:**
-  ```json
-  {
-    "agy-token-tracker": {
-      "Stop": [
-        {
-          "type": "command",
-          "command": "scripts\\run-hook.cmd",
-          "timeout": 10
-        }
-      ]
-    }
-  }
-  ```
-
-* **`mcp_config.json`:**
-  ```json
-  {
-    "mcpServers": {
-      "tracker": {
-        "command": "cmd",
-        "args": ["/c", "${PLUGIN_ROOT}\\scripts\\run-mcp.cmd"]
-      }
-    }
-  }
-  ```
-
-*(Alternatively, if `%USERPROFILE%\.local\bin` is on your Windows User `PATH` after `uv tool install --editable`, you can point `hooks.json` to `"agy-tokens-hook"` and `mcp_config.json` to `"command": "agy-tokens-mcp"` directly with no wrapper script.)*
 
 ### 3. Backfill existing local history
 
@@ -92,7 +64,7 @@ agy-tokens sync
 agy-tokens info
 ```
 
-*(Tip: running `agy-tokens sync` from an Antigravity agent shell once also enriches historical conversations with exact titles, project IDs, and subagent parent links via the local `ConversationService` API.)*
+*(Tip: running `agy-tokens sync` from an Antigravity agent shell enriches top-level conversations with exact titles and project IDs via the local `ConversationService` API; pass `--force` to also re-enrich previously synced subagents.)*
 
 ---
 
@@ -152,7 +124,7 @@ agy-tokens info
 ## Configuration (Environment Variables)
 
 - `AGY_TOKENS_DB` — Override SQLite database path (default: OS data dir via `platformdirs` — `~/Library/Application Support/agy-tokens/usage.db` on macOS, `$XDG_DATA_HOME/agy-tokens/usage.db` or `~/.local/share/agy-tokens/usage.db` on Linux, `%LOCALAPPDATA%\agy-tokens\usage.db` on Windows).
-- `AGY_TOKENS_PRICING` — Override local API pricing cache & overrides JSON path (default: `pricing.json` alongside `usage.db` in the OS data dir). User-defined entries under the `"overrides"` object in that file always take precedence over bundled and fetched rates and are preserved across `agy-tokens pricing update`.
+- `AGY_TOKENS_PRICING` — Override local API pricing cache & overrides JSON path (default: `pricing.json` alongside `usage.db`, moving with `AGY_TOKENS_DB` when overridden). User-defined entries under the `"overrides"` object in that file always take precedence over bundled and fetched rates and are preserved across `agy-tokens pricing update`.
 - `AGY_TOKENS_TZ` — Override IANA timezone for calendar day grouping (default: system local timezone).
 - `AGY_BRAIN_DIRS` — `os.pathsep`-separated list of Antigravity brain directories to scan during `sync` (`:` on macOS/Linux, `;` on Windows).
 - `AGY_PROJECTS_DIR` — Override Antigravity projects config directory (default: `~/.gemini/config/projects`).

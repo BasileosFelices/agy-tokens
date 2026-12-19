@@ -354,6 +354,12 @@ def run_background_quota_refresh(config: AppConfig) -> QuotaRefreshResult | None
         result = refresh_quota(config)
         if not result.ok and result.warning:
             sys.stderr.write(f"agy-tokens-hook quota warning: {result.warning}\n")
+    except Exception as exc:  # noqa: BLE001 — Record unexpected worker failures in schema_meta.
+        msg = str(exc).strip() or exc.__class__.__name__
+        _record_failure_safely(config, error_message=msg, attempted_at=utc_now_iso())
+        sys.stderr.write(f"agy-tokens-hook quota warning: {msg}\n")
+        return None
+    else:
         return result
     finally:
         with contextlib.suppress(StorageError):

@@ -134,6 +134,11 @@ interface QuotaOverviewPayload {
   refresh_warning: string | null;
 }
 
+interface ProjectOption {
+  project_id: string;
+  project_name: string;
+}
+
 interface DashboardPayload {
   view: 'dashboard';
   version: string;
@@ -141,7 +146,7 @@ interface DashboardPayload {
   db_path: string;
   filters: {
     days: number;
-    project: string;
+    project_id: string;
     model: string;
     rollup: boolean;
     sort_by: 'recent' | 'total' | 'output' | 'uncached';
@@ -175,7 +180,7 @@ interface DashboardPayload {
   models: ModelRow[];
   projects: ProjectRow[];
   conversations: ConversationRow[];
-  available_projects: string[];
+  available_projects: ProjectOption[];
   available_models: string[];
 }
 
@@ -216,7 +221,7 @@ const state: {
   detail: ConversationDetailPayload | null;
   tab: ActiveTab;
   days: number;
-  project: string;
+  projectId: string;
   model: string;
   rollup: boolean;
   sortBy: 'recent' | 'total' | 'output' | 'uncached';
@@ -238,7 +243,7 @@ const state: {
   detail: null,
   tab: 'conversations',
   days: 14,
-  project: '',
+  projectId: '',
   model: '',
   rollup: true,
   sortBy: 'recent',
@@ -440,7 +445,7 @@ async function fetchQuotaRefresh(): Promise<void> {
       arguments: {
         view: 'dashboard',
         days: state.days,
-        project: state.project || null,
+        project_id: state.projectId || null,
         model: state.model || null,
         rollup: state.rollup,
         sort_by: state.sortBy,
@@ -521,7 +526,7 @@ async function fetchDashboard(syncFirst = false, refreshPricing = false, refresh
       arguments: {
         view: 'dashboard',
         days: state.days,
-        project: state.project || null,
+        project_id: state.projectId || null,
         model: state.model || null,
         rollup: state.rollup,
         sort_by: state.sortBy,
@@ -1085,7 +1090,7 @@ function renderTable(data: DashboardPayload): string {
       </tr></thead>
       <tbody>${rows
         .map(
-          (r) => `<tr class="clickable-row" data-filter-project="${esc(r.project_name)}">
+          (r) => `<tr class="clickable-row" data-filter-project-id="${esc(r.project_id)}">
         <td class="cell-project">${esc(r.project_name)}</td>
         <td class="num num-secondary">${r.root_conversations}${r.subagents ? `+${r.subagents}` : ''}</td>
         ${metricCells(r)}
@@ -1250,7 +1255,7 @@ function render(): void {
     [0, 'All'],
   ];
 
-  const hasFilters = Boolean(state.project || state.model);
+  const hasFilters = Boolean(state.projectId || state.model);
   const statusNote = state.busy
     ? 'Syncing…'
     : data.sync && data.sync.invocations_inserted > 0
@@ -1281,12 +1286,12 @@ function render(): void {
 
       <div class="scope-row">
         <div class="scope-filters">
-          <select class="filter-select ${state.project ? 'is-filtered' : ''}" id="sel-project" aria-label="Filter by project">
+          <select class="filter-select ${state.projectId ? 'is-filtered' : ''}" id="sel-project" aria-label="Filter by project">
             <option value="">All projects</option>
             ${data.available_projects
               .map(
                 (p) =>
-                  `<option value="${esc(p)}" ${state.project === p ? 'selected' : ''}>${esc(p)}</option>`,
+                  `<option value="${esc(p.project_id)}" ${state.projectId === p.project_id ? 'selected' : ''}>${esc(p.project_name)}</option>`,
               )
               .join('')}
           </select>
@@ -1465,13 +1470,13 @@ function bindDashboardEvents(data: DashboardPayload): void {
   });
 
   document.getElementById('btn-clear')?.addEventListener('click', () => {
-    state.project = '';
+    state.projectId = '';
     state.model = '';
     void fetchDashboard(false);
   });
 
   document.getElementById('sel-project')?.addEventListener('change', (ev) => {
-    state.project = (ev.target as HTMLSelectElement).value;
+    state.projectId = (ev.target as HTMLSelectElement).value;
     void fetchDashboard(false);
   });
 
@@ -1510,10 +1515,10 @@ function bindDashboardEvents(data: DashboardPayload): void {
     });
   }
 
-  for (const el of document.querySelectorAll<HTMLElement>('[data-filter-project]')) {
+  for (const el of document.querySelectorAll<HTMLElement>('[data-filter-project-id]')) {
     el.addEventListener('click', () => {
-      const proj = el.dataset.filterProject ?? '';
-      state.project = state.project === proj ? '' : proj;
+      const pid = el.dataset.filterProjectId ?? '';
+      state.projectId = state.projectId === pid ? '' : pid;
       state.tab = 'conversations';
       void fetchDashboard(false);
     });
@@ -1567,7 +1572,7 @@ app.ontoolresult = (result) => {
       state.dashboard = dash;
       state.detail = null;
       state.days = dash.filters.days;
-      state.project = dash.filters.project;
+      state.projectId = dash.filters.project_id;
       state.model = dash.filters.model;
       state.rollup = dash.filters.rollup;
       state.sortBy = dash.filters.sort_by;

@@ -583,6 +583,8 @@ def render_info(
     grid.add_row("Date span", f"{fmt_local_ts(info.earliest_at, tz)} → {fmt_local_ts(info.latest_at, tz)}")
     hook_status = Text("configured", style="green") if info.hook_configured else Text("not configured", style="yellow")
     grid.add_row("Stop hook", Text.assemble(hook_status, f" ({info.hooks_file})"))
+    if info.hook_warning:
+        grid.add_row("", Text(f"⚠ {info.hook_warning}", style="yellow"))
     if pricing is not None:
         if pricing.fetched_source:
             date_part = pricing.fetched_at[:10] if pricing.fetched_at else "unknown date"

@@ -134,6 +134,14 @@ def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert res_upd.exit_code == 0
     assert pricing_file.is_file()
 
+    custom_pricing = tmp_path / "alt" / "custom-pricing.json"
+    res_upd_custom = runner.invoke(
+        app,
+        ["pricing", "update", "--source", "openrouter", "--pricing", str(custom_pricing)],
+    )
+    assert res_upd_custom.exit_code == 0
+    assert custom_pricing.is_file()
+
     res_after = runner.invoke(app, ["pricing", "show", "--format", "json"])
     assert res_after.exit_code == 0
     assert json.loads(res_after.stdout)["metadata"]["source"] == "openrouter"

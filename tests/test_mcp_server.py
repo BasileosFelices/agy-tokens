@@ -100,7 +100,7 @@ def test_open_token_tracker_and_query_usage(tmp_path: Path, monkeypatch: pytest.
     assert sc["summary"]["totals"]["est_cost_usd"] == pytest.approx(0.0147)
     assert sc["pricing"]["source"] == "bundled"
     assert sc["models"][0]["rate"]["model_key"] == "gemini-4-neon"
-    assert sc["spotlight"]["conversation"]["conversation_id"] == conv_id
+    assert "spotlight" not in sc
     assert len(sc["conversations"]) == 1
 
     # App-only drill-down query for conversation detail
@@ -202,6 +202,8 @@ def test_mcp_exact_filters_and_no_project_choice(tmp_path: Path, monkeypatch: py
             for cid, pid, pname, model in (
                 ("c-app", "p-app", "app", "gemini-3-5-flash"),
                 ("c-app-web", "p-app-web", "app-web", "gemini-3-5-flash-lite"),
+                ("c-dup-1", "p-dup-1", "same", "gemini-4-neon-high"),
+                ("c-dup-2", "p-dup-2", "same", "gemini-4-neon-high"),
                 ("c-none", "outside-of-project", None, "gemini-4-neon-high"),
             ):
                 upsert_conversation(conn, ConversationUpsert(conversation_id=cid, project_id=pid, project_name=pname))
@@ -216,7 +218,15 @@ def test_mcp_exact_filters_and_no_project_choice(tmp_path: Path, monkeypatch: py
     assert not proj_res.is_error
     assert proj_res.structured_content is not None
     assert [p["project_name"] for p in proj_res.structured_content["projects"]] == ["app"]
-    assert "(no project)" in proj_res.structured_content["available_projects"]
+    assert {"project_id": "outside-of-project", "project_name": "(no project)"} in proj_res.structured_content[
+        "available_projects"
+    ]
+
+    dup_res = query_usage(days=0, project_id="p-dup-1", sync_first=False)
+    assert not dup_res.is_error
+    assert dup_res.structured_content is not None
+    assert [p["project_id"] for p in dup_res.structured_content["projects"]] == ["p-dup-1"]
+    assert dup_res.structured_content["summary"]["totals"]["calls"] == 1
 
     model_res = query_usage(days=0, model="gemini-3-5-flash", sync_first=False)
     assert not model_res.is_error

@@ -14,11 +14,12 @@ from agy_tokens import __version__
 from agy_tokens.config import AppConfig, load_config, resolve_pricing_path
 from agy_tokens.db import open_db
 from agy_tokens.exceptions import DomainError
-from agy_tokens.pricing import PricingCatalog, PricingUpdateReport, load_pricing_catalog, update_pricing_cache
+from agy_tokens.pricing import PricingUpdateReport, load_pricing_catalog, update_pricing_cache
 from agy_tokens.queries import (
     QueryFilter,
     QuotaOverview,
     SortOrder,
+    effective_project_id_expr,
     effective_project_name_expr,
     query_by_conversation,
     query_by_day,
@@ -73,60 +74,17 @@ def _load_ui_html() -> str:
     return target.read_text(encoding="utf-8")
 
 
-def _build_spotlight(
-    conn: sqlite3.Connection,
-    *,
-    flt: QueryFilter,
-    pricing: PricingCatalog,
-) -> dict[str, object] | None:
-    """Return the most recently active root conversation and its project rollup."""
-    unfiltered = QueryFilter(tz=flt.tz)
-    recent = query_by_conversation(conn, unfiltered, rollup_subagents=True, limit=1, sort_by="recent", pricing=pricing)
-    if not recent:
-        return None
-    latest = recent[0]
-    project_rows = query_by_project(
-        conn,
-        QueryFilter(tz=flt.tz, project=latest.project_name, exact_match=True),
-        pricing=pricing,
-    )
-    matched_project = next((p for p in project_rows if p.project_name == latest.project_name), None)
-
-    return {
-        "conversation": {
-            "conversation_id": latest.conversation_id,
-            "title": latest.title,
-            "project_name": latest.project_name,
-            "subagent_count": latest.subagent_count,
-            "last_seen_at": latest.last_seen_at,
-            **latest.totals.to_dict(),
-            **latest.cost.to_dict(),
-        },
-        "project": (
-            {
-                "project_id": matched_project.project_id,
-                "project_name": matched_project.project_name,
-                "root_conversations": matched_project.root_conversations,
-                "subagents": matched_project.subagents,
-                **matched_project.totals.to_dict(),
-                **matched_project.cost.to_dict(),
-            }
-            if matched_project is not None
-            else None
-        ),
-    }
-
-
-def _list_filter_choices(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
+def _list_filter_choices(conn: sqlite3.Connection) -> tuple[list[dict[str, str]], list[str]]:
+    pid_expr = effective_project_id_expr("c")
     pname_expr = effective_project_name_expr("c", "p")
-    project_names = [
-        str(row["project_name"])
+    projects = [
+        {"project_id": str(row["project_id"]), "project_name": str(row["project_name"])}
         for row in conn.execute(
             f"""
-            SELECT DISTINCT {pname_expr} AS project_name
+            SELECT DISTINCT {pid_expr} AS project_id, {pname_expr} AS project_name
             FROM conversations c
             LEFT JOIN projects p ON p.project_id = c.project_id
-            ORDER BY LOWER(project_name)
+            ORDER BY LOWER({pname_expr}), LOWER({pid_expr})
             """,  # noqa: S608
         )
         if row["project_name"]
@@ -136,7 +94,7 @@ def _list_filter_choices(conn: sqlite3.Connection) -> tuple[list[str], list[str]
         for row in conn.execute("SELECT DISTINCT model FROM invocations ORDER BY LOWER(model)")
         if row["model"]
     ]
-    return project_names, model_names
+    return projects, model_names
 
 
 def _sync_report_dict(report: SyncReport | None) -> dict[str, int] | None:
@@ -262,6 +220,7 @@ def build_dashboard_payload(
     *,
     days: int | None = 14,
     project: str | None = None,
+    project_id: str | None = None,
     model: str | None = None,
     rollup: bool = True,
     sort_by: SortOrder = "recent",
@@ -295,6 +254,7 @@ def build_dashboard_payload(
         tz=tz,
         since=since_date,
         project=project.strip() if project and project.strip() else None,
+        project_id=project_id.strip() if project_id and project_id.strip() else None,
         model=model.strip() if model and model.strip() else None,
         exact_match=True,
     )
@@ -313,7 +273,6 @@ def build_dashboard_payload(
             sort_by=sort_by,
             pricing=pricing,
         )
-        spotlight = _build_spotlight(conn, flt=flt, pricing=pricing)
         quota_overview = query_quota_overview(conn, pricing=pricing, window_type="weekly", limit=25)
         available_projects, available_models = _list_filter_choices(conn)
     finally:
@@ -337,6 +296,7 @@ def build_dashboard_payload(
         "filters": {
             "days": days if days and days > 0 else 0,
             "project": flt.project or "",
+            "project_id": flt.project_id or "",
             "model": flt.model or "",
             "rollup": rollup,
             "sort_by": sort_by,
@@ -345,7 +305,6 @@ def build_dashboard_payload(
         "pricing": pricing.metadata_dict(),
         "pricing_updated": _pricing_update_dict(pricing_update),
         "quota": _quota_overview_dict(quota_overview, refresh_warning=quota_refresh_warning),
-        "spotlight": spotlight,
         "summary": {
             "totals": {**t.to_dict(), **summary.cost.to_dict()},
             "root_conversations": summary.root_conversations,
@@ -482,6 +441,7 @@ def dashboard_html() -> str:
 def open_token_tracker(
     days: int = 14,
     project: str | None = None,
+    project_id: str | None = None,
     model: str | None = None,
     rollup: bool = True,
 ) -> types.CallToolResult:
@@ -492,6 +452,7 @@ def open_token_tracker(
             cfg,
             days=days,
             project=project,
+            project_id=project_id,
             model=model,
             rollup=rollup,
             sort_by="recent",
@@ -519,6 +480,7 @@ def query_usage(
     view: Literal["dashboard", "conversation", "quota_burndown"] = "dashboard",
     days: int = 14,
     project: str | None = None,
+    project_id: str | None = None,
     model: str | None = None,
     rollup: bool = True,
     sort_by: SortOrder = "recent",
@@ -553,6 +515,7 @@ def query_usage(
                 cfg,
                 days=days,
                 project=project,
+                project_id=project_id,
                 model=model,
                 rollup=rollup,
                 sort_by=sort_by,

@@ -39,9 +39,16 @@ def test_load_config_defaults_and_env_overrides(monkeypatch: pytest.MonkeyPatch,
     assert cfg.pricing_path == fake_data_dir / DEFAULT_PRICING_FILENAME
     assert resolve_pricing_path(cfg) == fake_data_dir / DEFAULT_PRICING_FILENAME
 
-    custom_db = tmp_path / "custom.db"
-    custom_pricing = tmp_path / "custom-pricing.json"
+    custom_dir = tmp_path / "custom-dir"
+    custom_db = custom_dir / "custom.db"
     monkeypatch.setenv("AGY_TOKENS_DB", str(custom_db))
+    monkeypatch.delenv("AGY_TOKENS_PRICING", raising=False)
+    db_only = load_config()
+    assert db_only.db_path == custom_db
+    assert db_only.pricing_path == custom_dir / DEFAULT_PRICING_FILENAME
+    assert resolve_pricing_path(db_only) == custom_dir / DEFAULT_PRICING_FILENAME
+
+    custom_pricing = tmp_path / "custom-pricing.json"
     monkeypatch.setenv("AGY_TOKENS_PRICING", str(custom_pricing))
 
     overridden = load_config()

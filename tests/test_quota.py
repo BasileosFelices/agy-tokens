@@ -405,6 +405,26 @@ def test_quota_cycle_window_is_half_open(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_run_background_quota_refresh_records_unexpected_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_tokens.quota import run_background_quota_refresh  # noqa: PLC0415
+
+    cfg = load_config(db_override=tmp_path / "usage.db")
+
+    def _boom(_cfg: object) -> object:
+        raise RuntimeError("unexpected crash")
+
+    monkeypatch.setattr("agy_tokens.quota.refresh_quota", _boom)
+    assert run_background_quota_refresh(cfg) is None
+
+    conn = open_db(cfg.db_path, readonly=True)
+    try:
+        st = load_quota_poll_status(conn)
+        assert st.last_error == "unexpected crash"
+        assert st.consecutive_failures == 1
+    finally:
+        conn.close()
+
+
 def test_detached_spawn_flags_posix_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agy_tokens.quota.sys.platform", "darwin")
     assert _detached_spawn_flags() == (0, True)
