@@ -8,7 +8,7 @@ Long-term SQLite token usage tracker for **Google Antigravity** (Desktop App & C
 - **Exact token breakdown** per model call: `uncached input`, `cached (cache_read)`, `total input`, `cache hit %`, `output`, and `total`.
 - **Zero-token in-app dashboard (MCP App):** Open directly from **Plugins** in the left sidebar (`global` full-page view) or beside your chat from **Overview → Plugins** / side-panel **`+`** (`aux_pane`) without spending any LLM tokens.
 - **Automatic `Stop` hook** (`agy-tokens-hook`, stdlib-only, ~37 ms) records new model calls and links subagents to their root conversation & project at the end of every turn.
-- **Rich CLI reports** by day, model, project, and conversation (with subagent roll-up), plus JSON and CSV export.
+- **Rich CLI reports** by day, model, project, conversation (with subagent roll-up), and weekly/5h quota cycles (with burndown & unused-quota estimates), plus JSON and CSV export.
 
 ---
 
@@ -104,9 +104,15 @@ agy-tokens days --exact
 agy-tokens days --format csv > daily_tokens.csv
 agy-tokens projects --format json
 
+# Live quota limits & weekly cycle history (uses zero-token `agy usage --json`)
+agy-tokens quota
+agy-tokens quota --refresh --costs    # poll now & show implied 100% weekly capacity
+agy-tokens quota --group gemini --window weekly
+agy-tokens quota --format json
+
 # Manual incremental sync & diagnostics
 agy-tokens sync
-agy-tokens sync --force
+agy-tokens sync --force --no-quota
 agy-tokens info
 ```
 
@@ -119,6 +125,9 @@ agy-tokens info
 - `AGY_PROJECTS_DIR` — Override Antigravity projects config directory (default: `~/.gemini/config/projects`).
 - `AGY_HOOKS_FILE` — Override global hooks config path checked by `info` (default: `~/.gemini/config/hooks.json`).
 - `AGY_TOKENS_APP_HTML` — Override path to `dashboard.html` for fast UI iteration without reinstalling.
+- `AGY_BIN` — Override path to the `agy` CLI executable used for `agy usage --json` quota polling.
+- `AGY_TOKENS_QUOTA_COOLDOWN` — Minimum seconds between background quota refreshes triggered by the `Stop` hook (default: `300`).
+- `AGY_TOKENS_DISABLE_QUOTA_HOOK` — Set to `1` to disable automatic background quota polling from the `Stop` hook.
 
 ## Development
 

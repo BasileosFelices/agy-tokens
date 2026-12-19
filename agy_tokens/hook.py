@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from agy_tokens.config import load_config
+from agy_tokens.quota import maybe_spawn_quota_refresh, run_background_quota_refresh
 from agy_tokens.sync import sync_single_transcript
 
 _BRAIN_MARKER = "/.gemini/antigravity/brain/"
@@ -55,10 +56,21 @@ def handle_hook_payload(raw_stdin: str) -> None:
         last_user_input=_str_or_none(payload.get("lastUserInput")),
         use_api=True,
     )
+    try:
+        maybe_spawn_quota_refresh(config)
+    except Exception as exc:  # noqa: BLE001 — Quota refresh spawn must never break transcript sync.
+        sys.stderr.write(f"agy-tokens-hook quota warning: {exc}\n")
 
 
 def main() -> None:
     """CLI entrypoint for `agy-tokens-hook` (and `agy-tokens hook`)."""
+    if sys.argv[1:2] == ["--refresh-quota"]:
+        try:
+            run_background_quota_refresh(load_config())
+        except Exception as exc:  # noqa: BLE001 — Detached worker must exit cleanly.
+            sys.stderr.write(f"agy-tokens-hook quota warning: {exc}\n")
+        return
+
     try:
         raw = sys.stdin.read()
         handle_hook_payload(raw)

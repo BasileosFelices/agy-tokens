@@ -16,11 +16,40 @@ DEFAULT_BRAIN_SOURCES: tuple[tuple[str, str], ...] = (
 )
 
 
+DEFAULT_QUOTA_COOLDOWN_SECONDS = 300
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
 def _env_path(var_name: str, default: Path) -> Path:
     raw = os.environ.get(var_name)
     if raw is None or not raw.strip():
         return default
     return Path(raw.strip()).expanduser()
+
+
+def _env_str(var_name: str) -> str | None:
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip()
+
+
+def _env_non_negative_int(var_name: str, default: int) -> int:
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return max(parsed, 0)
+
+
+def _env_bool(var_name: str) -> bool:
+    raw = os.environ.get(var_name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def _env_brain_dirs(home: Path) -> tuple[tuple[str, Path], ...]:
@@ -49,6 +78,9 @@ class AppConfig:
     brain_dirs: tuple[tuple[str, Path], ...]
     timezone_name: str | None = None
     pricing_path: Path | None = None
+    agy_bin: str | None = None
+    quota_cooldown_seconds: int = DEFAULT_QUOTA_COOLDOWN_SECONDS
+    disable_quota_hook: bool = False
 
 
 def resolve_pricing_path(config: AppConfig) -> Path:
@@ -76,6 +108,9 @@ def load_config(
 
     env_tz = os.environ.get("AGY_TOKENS_TZ")
     tz_name = tz_override if tz_override is not None else (env_tz.strip() if env_tz and env_tz.strip() else None)
+    agy_bin = _env_str("AGY_BIN")
+    quota_cooldown = _env_non_negative_int("AGY_TOKENS_QUOTA_COOLDOWN", DEFAULT_QUOTA_COOLDOWN_SECONDS)
+    disable_quota_hook = _env_bool("AGY_TOKENS_DISABLE_QUOTA_HOOK")
 
     return AppConfig(
         db_path=db_path,
@@ -84,4 +119,7 @@ def load_config(
         brain_dirs=brain_dirs,
         timezone_name=tz_name,
         pricing_path=pricing_path,
+        agy_bin=agy_bin,
+        quota_cooldown_seconds=quota_cooldown,
+        disable_quota_hook=disable_quota_hook,
     )

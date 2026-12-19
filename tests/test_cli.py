@@ -7,7 +7,9 @@ import pytest
 from typer.testing import CliRunner
 
 from agy_tokens import pricing as pricing_mod
+from agy_tokens import quota as quota_mod
 from agy_tokens.cli import app
+from agy_tokens.db import QuotaBucketSample
 
 runner = CliRunner()
 
@@ -61,7 +63,7 @@ def _seed_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_cli_sync_and_reports_respect_timezone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _seed_env(tmp_path, monkeypatch)
 
-    res_sync = runner.invoke(app, ["sync", "--no-api"])
+    res_sync = runner.invoke(app, ["sync", "--no-api", "--no-quota"])
     assert res_sync.exit_code == 0
 
     # 2026-12-18T23:30:10Z is 2026-12-19 in Europe/Prague (UTC+1)!
@@ -112,7 +114,7 @@ def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyP
     _seed_env(tmp_path, monkeypatch)
     pricing_file = tmp_path / "pricing.json"
     monkeypatch.setenv("AGY_TOKENS_PRICING", str(pricing_file))
-    runner.invoke(app, ["sync", "--no-api"])
+    runner.invoke(app, ["sync", "--no-api", "--no-quota"])
 
     res_show = runner.invoke(app, ["pricing", "show", "--format", "json"])
     assert res_show.exit_code == 0
@@ -135,3 +137,56 @@ def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyP
     res_after = runner.invoke(app, ["pricing", "show", "--format", "json"])
     assert res_after.exit_code == 0
     assert json.loads(res_after.stdout)["metadata"]["source"] == "openrouter"
+
+
+def test_cli_quota_formats_and_failure_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_env(tmp_path, monkeypatch)
+    runner.invoke(app, ["sync", "--no-api", "--no-quota"])
+
+    monkeypatch.setattr(
+        quota_mod,
+        "fetch_live_quota",
+        lambda **_kw: [
+            QuotaBucketSample(
+                "gemini-weekly",
+                "Gemini Models",
+                "Weekly Limit Remaining",
+                "weekly",
+                "Gemini Neon",
+                0.5,
+                "2026-12-22T00:00:00Z",
+            ),
+            QuotaBucketSample(
+                "3p-5h",
+                "Claude and GPT models",
+                "Five Hour Limit Remaining",
+                "5h",
+                "Claude Opus",
+                1.0,
+                None,
+            ),
+        ],
+    )
+    res_json = runner.invoke(app, ["quota", "--refresh", "--format", "json"])
+    assert res_json.exit_code == 0
+    payload = json.loads(res_json.stdout)
+    assert len(payload["live_buckets"]) == 2
+    assert len(payload["cycles"]) == 1
+    assert payload["cycles"][0]["total_tokens"] == 10400
+    assert payload["cycles"][0]["est_unused_tokens"] == 10400
+    assert payload["burndown"] is not None
+
+    res_csv = runner.invoke(app, ["quota", "--no-refresh", "--format", "csv"])
+    assert res_csv.exit_code == 0
+    assert "bucket_id,group_name,window_type" in res_csv.stdout
+    assert "gemini-weekly,Gemini Models,weekly" in res_csv.stdout
+
+    # Simulated failure surfaces warning on stderr and in table without dropping cached cycles.
+    def _boom(**_kw: object) -> list[QuotaBucketSample]:
+        raise quota_mod.QuotaError("auth expired")
+
+    monkeypatch.setattr(quota_mod, "fetch_live_quota", _boom)
+    res_warn = runner.invoke(app, ["quota", "--refresh"], env={"COLUMNS": "140"})
+    assert res_warn.exit_code == 0
+    assert "auth expired" in res_warn.stdout
+    assert "Gemini Models" in res_warn.stdout

@@ -3,19 +3,25 @@
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import date, tzinfo
+from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 from typing import Literal
 
+from agy_tokens.db import QUOTA_EXHAUSTED_EPS, QuotaPollStatus, load_quota_poll_status
 from agy_tokens.exceptions import NotFoundError, ValidationError
 from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.projects import NO_PROJECT_ID, NO_PROJECT_NAME
-from agy_tokens.time_utils import local_date_bounds_to_utc, to_local_date
+from agy_tokens.quota import QuotaGroupKey, bucket_quota_group, classify_model_quota_group
+from agy_tokens.time_utils import local_date_bounds_to_utc, parse_utc_timestamp, to_local_date, utc_now
 
 UNKNOWN_PROJECT_ID = "__unknown__"
 UNKNOWN_PROJECT_NAME = "(unknown)"
+_MIN_USED_FRACTION_FOR_ESTIMATE = 0.05
 
 SortOrder = Literal["total", "recent", "output", "uncached"]
+QuotaWindowFilter = Literal["weekly", "5h", "all"]
+QuotaGroupFilter = Literal["all", "gemini", "3p"]
+QuotaCycleStatus = Literal["active", "active_exhausted", "ended", "ended_exhausted"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +169,72 @@ class DbInfo:
     latest_at: str | None
     hooks_file: Path
     hook_configured: bool
+    quota_cycles: int = 0
+    quota_snapshots: int = 0
+    quota_poll_status: QuotaPollStatus = field(default_factory=QuotaPollStatus)
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaLiveBucket:
+    """Latest polled quota reading for a single bucket."""
+
+    bucket_id: str
+    group_key: QuotaGroupKey | None
+    group_name: str
+    bucket_name: str
+    window_type: str
+    models_description: str | None
+    remaining_fraction: float
+    reset_time: str | None
+    sampled_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaBurndownPoint:
+    """One timestamped remaining-fraction point in a cycle burndown curve."""
+
+    sampled_at: str
+    remaining_fraction: float
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaCycleRow:
+    """One recorded quota cycle correlated with token usage, cost, and unused estimates."""
+
+    bucket_id: str
+    group_key: QuotaGroupKey | None
+    group_name: str
+    bucket_name: str
+    window_type: str
+    window_start: str
+    reset_time: str
+    first_sampled_at: str
+    last_sampled_at: str
+    first_remaining_fraction: float
+    last_remaining_fraction: float
+    min_remaining_fraction: float
+    exhausted_at: str | None
+    sample_count: int
+    status: QuotaCycleStatus
+    time_left_seconds: int | None
+    totals: TokenTotals
+    cost: CostBreakdown
+    unattributed_calls: int
+    est_unused_usd: float | None
+    est_unused_tokens: int | None
+    implied_capacity_usd: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaOverview:
+    """Combined live quota readings, correlated cycles, poll status, and selected burndown series."""
+
+    live_buckets: tuple[QuotaLiveBucket, ...]
+    cycles: tuple[QuotaCycleRow, ...]
+    poll_status: QuotaPollStatus
+    active_burndown_key: tuple[str, str] | None
+    active_burndown_window_start: str | None
+    active_burndown: tuple[QuotaBurndownPoint, ...]
 
 
 def _effective_project_id_expr(conv_alias: str = "c") -> str:
@@ -911,6 +983,14 @@ def _find_configured_hook_file(hooks_file: Path) -> Path | None:
     return None
 
 
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
 def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | None) -> DbInfo:
     """Inspect database statistics and Stop hook configuration (global or plugin)."""
     db_exists = db_path.is_file()
@@ -946,6 +1026,14 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
     ).fetchone()
     proj_row = conn.execute("SELECT COUNT(*) AS cnt FROM projects").fetchone()
 
+    quota_cycles = 0
+    quota_snapshots = 0
+    if _table_exists(conn, "quota_cycles"):
+        quota_cycles = int(conn.execute("SELECT COUNT(*) AS cnt FROM quota_cycles").fetchone()["cnt"])
+    if _table_exists(conn, "quota_snapshots"):
+        quota_snapshots = int(conn.execute("SELECT COUNT(*) AS cnt FROM quota_snapshots").fetchone()["cnt"])
+    quota_poll_status = load_quota_poll_status(conn)
+
     return DbInfo(
         db_path=db_path,
         db_exists=db_exists,
@@ -958,4 +1046,361 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
         latest_at=str(inv_row["latest"]) if inv_row["latest"] else None,
         hooks_file=effective_hooks_file,
         hook_configured=hook_ok,
+        quota_cycles=quota_cycles,
+        quota_snapshots=quota_snapshots,
+        quota_poll_status=quota_poll_status,
+    )
+
+
+def _compute_cycle_status(
+    *,
+    reset_time: str,
+    last_remaining_fraction: float,
+    min_remaining_fraction: float,
+    exhausted_at: str | None,
+    last_sampled_at: str,
+    now_dt: datetime,
+) -> tuple[QuotaCycleStatus, int | None]:
+    reset_dt = parse_utc_timestamp(reset_time)
+    if now_dt < reset_dt:
+        time_left = max(0, int((reset_dt - now_dt).total_seconds()))
+        status: QuotaCycleStatus = "active_exhausted" if last_remaining_fraction <= QUOTA_EXHAUSTED_EPS else "active"
+        return status, time_left
+
+    if exhausted_at is not None or min_remaining_fraction <= QUOTA_EXHAUSTED_EPS:
+        ex_dt = parse_utc_timestamp(exhausted_at) if exhausted_at else parse_utc_timestamp(last_sampled_at)
+        waited = max(0, int((reset_dt - ex_dt).total_seconds()))
+        return "ended_exhausted", waited
+    return "ended", 0
+
+
+def _estimate_unused_quota(
+    *,
+    remaining_fraction: float,
+    totals: TokenTotals,
+    cost: CostBreakdown,
+) -> tuple[float | None, int | None, float | None]:
+    rem = min(max(remaining_fraction, 0.0), 1.0)
+    used = 1.0 - rem
+    if rem <= QUOTA_EXHAUSTED_EPS:
+        est_unused_usd = 0.0 if cost.has_priced else None
+        est_unused_tokens = 0 if totals.total_tokens > 0 else None
+        implied_cap = cost.total_usd if cost.has_priced else None
+        return est_unused_usd, est_unused_tokens, implied_cap
+    if used >= _MIN_USED_FRACTION_FOR_ESTIMATE:
+        ratio = rem / used
+        implied_cap = (cost.total_usd / used) if cost.has_priced and cost.total_usd > 0 else None
+        est_unused_usd = (cost.total_usd * ratio) if cost.has_priced and cost.total_usd > 0 else None
+        est_unused_tokens = round(totals.total_tokens * ratio) if totals.total_tokens > 0 else None
+        return est_unused_usd, est_unused_tokens, implied_cap
+    return None, None, None
+
+
+def query_quota_live(conn: sqlite3.Connection) -> tuple[QuotaLiveBucket, ...]:
+    """Return latest polled quota readings ordered by group and window."""
+    if not _table_exists(conn, "quota_latest"):
+        return ()
+    rows = conn.execute(
+        """
+        SELECT bucket_id, group_name, bucket_name, window_type,
+               models_description, remaining_fraction, reset_time, sampled_at
+        FROM quota_latest
+        ORDER BY
+            CASE WHEN bucket_id LIKE 'gemini-%' THEN 0 WHEN bucket_id LIKE '3p-%' THEN 1 ELSE 2 END,
+            CASE WHEN window_type = 'weekly' THEN 0 WHEN window_type = '5h' THEN 1 ELSE 2 END,
+            bucket_id
+        """,
+    ).fetchall()
+    return tuple(
+        QuotaLiveBucket(
+            bucket_id=str(r["bucket_id"]),
+            group_key=bucket_quota_group(str(r["bucket_id"]), str(r["group_name"])),
+            group_name=str(r["group_name"]),
+            bucket_name=str(r["bucket_name"]),
+            window_type=str(r["window_type"]),
+            models_description=str(r["models_description"]) if r["models_description"] else None,
+            remaining_fraction=float(r["remaining_fraction"]),
+            reset_time=str(r["reset_time"]) if r["reset_time"] else None,
+            sampled_at=str(r["sampled_at"]),
+        )
+        for r in rows
+    )
+
+
+def _aggregate_cycle_usage(
+    rows: list[sqlite3.Row],
+    *,
+    window_start: str,
+    reset_time: str,
+    group_key: QuotaGroupKey | None,
+    pricing: PricingCatalog,
+) -> tuple[TokenTotals, CostBreakdown, int]:
+    by_model: dict[str, list[int]] = {}
+    unattributed = 0
+    for inv in rows:
+        ts = str(inv["created_at"])
+        if ts < window_start or ts > reset_time:
+            continue
+        model = str(inv["model"])
+        inv_group = classify_model_quota_group(model)
+        if inv_group is None:
+            unattributed += 1
+            continue
+        if group_key is None or inv_group != group_key:
+            continue
+        acc = by_model.get(model)
+        if acc is None:
+            acc = [0, 0, 0, 0]
+            by_model[model] = acc
+        acc[0] += 1
+        acc[1] += int(inv["uncached_input_tokens"])
+        acc[2] += int(inv["cache_read_tokens"])
+        acc[3] += int(inv["output_tokens"])
+
+    calls = 0
+    unc = 0
+    cache = 0
+    out = 0
+    costs: list[CostBreakdown] = []
+    for model_name, (m_calls, m_unc, m_cache, m_out) in by_model.items():
+        calls += m_calls
+        unc += m_unc
+        cache += m_cache
+        out += m_out
+        costs.append(
+            pricing.estimate_tokens(
+                model_name,
+                calls=m_calls,
+                uncached_input=m_unc,
+                cache_read=m_cache,
+                output=m_out,
+            ),
+        )
+    totals = TokenTotals(calls=calls, uncached_input=unc, cache_read=cache, output=out)
+    return totals, sum_costs(costs), unattributed
+
+
+def query_quota_cycles(
+    conn: sqlite3.Connection,
+    *,
+    pricing: PricingCatalog,
+    window_type: QuotaWindowFilter = "weekly",
+    group: QuotaGroupFilter = "all",
+    limit: int = 20,
+    now_utc: datetime | None = None,
+) -> tuple[QuotaCycleRow, ...]:
+    """Query recorded quota cycles correlated with matching model-group tokens, cost, and unused estimates."""
+    if not _table_exists(conn, "quota_cycles"):
+        return ()
+
+    clauses: list[str] = []
+    params: list[object] = []
+    if window_type != "all":
+        clauses.append("window_type = ?")
+        params.append(window_type)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    raw_cycles = conn.execute(
+        f"""
+        SELECT bucket_id, reset_time, window_start, window_type,
+               group_name, bucket_name, models_description,
+               first_sampled_at, last_sampled_at,
+               first_remaining_fraction, last_remaining_fraction, min_remaining_fraction,
+               exhausted_at, sample_count
+        FROM quota_cycles
+        {where_sql}
+        ORDER BY reset_time DESC, bucket_id ASC
+        """,  # noqa: S608
+        params,
+    ).fetchall()
+
+    filtered_cycles: list[tuple[sqlite3.Row, QuotaGroupKey | None]] = []
+    for row in raw_cycles:
+        gkey = bucket_quota_group(str(row["bucket_id"]), str(row["group_name"]))
+        if group not in ("all", gkey):
+            continue
+        filtered_cycles.append((row, gkey))
+        if limit > 0 and len(filtered_cycles) >= limit:
+            break
+
+    if not filtered_cycles:
+        return ()
+
+    min_start = min(str(r["window_start"]) for r, _ in filtered_cycles)
+    max_reset = max(str(r["reset_time"]) for r, _ in filtered_cycles)
+    inv_rows = conn.execute(
+        """
+        SELECT created_at, model, uncached_input_tokens, cache_read_tokens, output_tokens
+        FROM invocations
+        WHERE created_at >= ? AND created_at <= ?
+        ORDER BY created_at ASC
+        """,
+        (min_start, max_reset),
+    ).fetchall()
+
+    now_dt = now_utc.astimezone(UTC) if now_utc is not None else utc_now()
+    results: list[QuotaCycleRow] = []
+    for row, gkey in filtered_cycles:
+        window_start = str(row["window_start"])
+        reset_time = str(row["reset_time"])
+        last_sampled_at = str(row["last_sampled_at"])
+        last_rem = float(row["last_remaining_fraction"])
+        min_rem = float(row["min_remaining_fraction"])
+        exhausted_at = str(row["exhausted_at"]) if row["exhausted_at"] else None
+
+        totals, cost, unattributed = _aggregate_cycle_usage(
+            inv_rows,
+            window_start=window_start,
+            reset_time=reset_time,
+            group_key=gkey,
+            pricing=pricing,
+        )
+        status, time_left_seconds = _compute_cycle_status(
+            reset_time=reset_time,
+            last_remaining_fraction=last_rem,
+            min_remaining_fraction=min_rem,
+            exhausted_at=exhausted_at,
+            last_sampled_at=last_sampled_at,
+            now_dt=now_dt,
+        )
+        est_unused_usd, est_unused_tokens, implied_cap = _estimate_unused_quota(
+            remaining_fraction=last_rem,
+            totals=totals,
+            cost=cost,
+        )
+        results.append(
+            QuotaCycleRow(
+                bucket_id=str(row["bucket_id"]),
+                group_key=gkey,
+                group_name=str(row["group_name"]),
+                bucket_name=str(row["bucket_name"]),
+                window_type=str(row["window_type"]),
+                window_start=window_start,
+                reset_time=reset_time,
+                first_sampled_at=str(row["first_sampled_at"]),
+                last_sampled_at=last_sampled_at,
+                first_remaining_fraction=float(row["first_remaining_fraction"]),
+                last_remaining_fraction=last_rem,
+                min_remaining_fraction=min_rem,
+                exhausted_at=exhausted_at,
+                sample_count=int(row["sample_count"]),
+                status=status,
+                time_left_seconds=time_left_seconds,
+                totals=totals,
+                cost=cost,
+                unattributed_calls=unattributed,
+                est_unused_usd=est_unused_usd,
+                est_unused_tokens=est_unused_tokens,
+                implied_capacity_usd=implied_cap,
+            ),
+        )
+    return tuple(results)
+
+
+def query_quota_burndown(
+    conn: sqlite3.Connection,
+    *,
+    bucket_id: str,
+    reset_time: str,
+) -> tuple[str | None, tuple[QuotaBurndownPoint, ...]]:
+    """Return `(window_start, ordered_points)` for a single cycle's burndown chart."""
+    if not _table_exists(conn, "quota_cycles"):
+        return None, ()
+
+    cycle = conn.execute(
+        """
+        SELECT window_start, last_sampled_at, last_remaining_fraction
+        FROM quota_cycles
+        WHERE bucket_id = ? AND reset_time = ?
+        """,
+        (bucket_id, reset_time),
+    ).fetchone()
+    if cycle is None:
+        return None, ()
+
+    window_start = str(cycle["window_start"])
+    last_sampled_at = str(cycle["last_sampled_at"])
+    last_rem = float(cycle["last_remaining_fraction"])
+
+    points: list[QuotaBurndownPoint] = []
+    if _table_exists(conn, "quota_snapshots"):
+        rows = conn.execute(
+            """
+            SELECT sampled_at, remaining_fraction
+            FROM quota_snapshots
+            WHERE bucket_id = ? AND reset_time = ?
+            ORDER BY sampled_at ASC, id ASC
+            """,
+            (bucket_id, reset_time),
+        ).fetchall()
+        points = [
+            QuotaBurndownPoint(sampled_at=str(r["sampled_at"]), remaining_fraction=float(r["remaining_fraction"]))
+            for r in rows
+        ]
+
+    if not points:
+        points = [
+            QuotaBurndownPoint(sampled_at=window_start, remaining_fraction=1.0),
+            QuotaBurndownPoint(sampled_at=last_sampled_at, remaining_fraction=last_rem),
+        ]
+    else:
+        if points[0].sampled_at > window_start:
+            points.insert(0, QuotaBurndownPoint(sampled_at=window_start, remaining_fraction=1.0))
+        if last_sampled_at > points[-1].sampled_at:
+            points.append(QuotaBurndownPoint(sampled_at=last_sampled_at, remaining_fraction=last_rem))
+    return window_start, tuple(points)
+
+
+def query_quota_overview(
+    conn: sqlite3.Connection,
+    *,
+    pricing: PricingCatalog,
+    window_type: QuotaWindowFilter = "weekly",
+    group: QuotaGroupFilter = "all",
+    limit: int = 20,
+    now_utc: datetime | None = None,
+) -> QuotaOverview:
+    """Return live buckets, correlated cycles, poll status, and default burndown curve."""
+    live = query_quota_live(conn)
+    cycles = query_quota_cycles(
+        conn,
+        pricing=pricing,
+        window_type=window_type,
+        group=group,
+        limit=limit,
+        now_utc=now_utc,
+    )
+    poll_status = load_quota_poll_status(conn)
+
+    selected: QuotaCycleRow | None = None
+    for c in cycles:
+        if c.status in {"active", "active_exhausted"} and c.bucket_id == "gemini-weekly":
+            selected = c
+            break
+    if selected is None:
+        for c in cycles:
+            if c.status in {"active", "active_exhausted"}:
+                selected = c
+                break
+    if selected is None and cycles:
+        selected = cycles[0]
+
+    burndown_key: tuple[str, str] | None = None
+    burndown_start: str | None = None
+    burndown_points: tuple[QuotaBurndownPoint, ...] = ()
+    if selected is not None:
+        burndown_key = (selected.bucket_id, selected.reset_time)
+        burndown_start, burndown_points = query_quota_burndown(
+            conn,
+            bucket_id=selected.bucket_id,
+            reset_time=selected.reset_time,
+        )
+
+    return QuotaOverview(
+        live_buckets=live,
+        cycles=cycles,
+        poll_status=poll_status,
+        active_burndown_key=burndown_key,
+        active_burndown_window_start=burndown_start,
+        active_burndown=burndown_points,
     )

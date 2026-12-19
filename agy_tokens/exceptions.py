@@ -33,3 +33,9 @@ class PricingError(DomainError):
     """Raised when pricing rates cannot be fetched or parsed."""
 
     default_detail = "Pricing error"
+
+
+class QuotaError(DomainError):
+    """Raised when live quota usage cannot be fetched or parsed."""
+
+    default_detail = "Quota error"

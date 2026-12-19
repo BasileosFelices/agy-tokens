@@ -4,7 +4,7 @@ import csv
 import json
 import sys
 from collections.abc import Sequence
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 from typing import Literal
 
 from rich import box
@@ -21,11 +21,13 @@ from agy_tokens.queries import (
     DbInfo,
     ModelRow,
     ProjectRow,
+    QuotaCycleRow,
+    QuotaOverview,
     SummaryData,
     TokenTotals,
     sum_totals,
 )
-from agy_tokens.time_utils import parse_utc_timestamp
+from agy_tokens.time_utils import parse_utc_timestamp, utc_now
 
 OutputFormat = Literal["table", "json", "csv"]
 
@@ -585,7 +587,191 @@ def render_info(
         if pricing.override_count:
             label += f" · {pricing.override_count} override(s)"
         grid.add_row("Pricing", label)
+    qp = info.quota_poll_status
+    if info.quota_cycles or info.quota_snapshots or qp.last_success_at or qp.last_error:
+        q_parts = [f"{info.quota_cycles:,} cycles", f"{info.quota_snapshots:,} snapshots"]
+        if qp.last_success_at:
+            q_parts.append(f"last ok {fmt_local_ts(qp.last_success_at, tz)}")
+        q_text = Text(" · ".join(q_parts))
+        if qp.last_error:
+            fail_ts = fmt_local_ts(qp.last_attempt_at, tz)
+            q_text.append(f"  ⚠ last failed ({fail_ts}, {qp.consecutive_failures}x): {qp.last_error}", style="yellow")
+        grid.add_row("Quota", q_text)
+    else:
+        grid.add_row("Quota", Text("no snapshots yet (run `agy-tokens quota --refresh`)", style="dim"))
     console.print(Panel(grid, title="agy-tokens status", border_style="blue", expand=False))
+
+
+_SECONDS_PER_DAY = 86_400
+_SECONDS_PER_HOUR = 3_600
+_SECONDS_PER_MINUTE = 60
+_BAR_WIDTH = 12
+_QUOTA_LOW_PCT = 20.0
+_QUOTA_MID_PCT = 50.0
+
+
+def fmt_duration_compact(seconds: int | None) -> str:
+    """Format a duration in seconds as compact `Xd Yh`, `Xh Ym`, `Xm`, or `<1m`."""
+    if seconds is None:
+        return "—"
+    total = max(int(seconds), 0)
+    if total < _SECONDS_PER_MINUTE:
+        return "<1m"
+    days, rem = divmod(total, _SECONDS_PER_DAY)
+    hours, rem = divmod(rem, _SECONDS_PER_HOUR)
+    minutes = rem // _SECONDS_PER_MINUTE
+    if days > 0:
+        return f"{days}d {hours}h" if hours > 0 else f"{days}d"
+    if hours > 0:
+        return f"{hours}h {minutes}m" if minutes > 0 else f"{hours}h"
+    return f"{minutes}m"
+
+
+def _fmt_quota_bar(remaining_fraction: float) -> Text:
+    clamped = min(max(remaining_fraction, 0.0), 1.0)
+    pct = clamped * 100.0
+    filled = round(clamped * _BAR_WIDTH)
+    bar = "█" * filled + "░" * (_BAR_WIDTH - filled)
+    style = "green" if pct >= _QUOTA_MID_PCT else ("yellow" if pct >= _QUOTA_LOW_PCT else "red")
+    return Text(f"{bar} {pct:5.1f}%", style=style)
+
+
+def _fmt_cycle_status(row: QuotaCycleRow) -> Text:
+    dur = fmt_duration_compact(row.time_left_seconds)
+    if row.status == "active":
+        return Text(f"{dur} left", style="green")
+    if row.status == "active_exhausted":
+        return Text(f"Hit 0% · {dur}", style="red")
+    if row.status == "ended_exhausted":
+        return Text(f"Hit 0% · {dur} early", style="yellow")
+    return Text("Ended", style="dim")
+
+
+def _fmt_unused_cell(row: QuotaCycleRow, *, exact: bool) -> Text:
+    if row.est_unused_usd is None and row.est_unused_tokens is None:
+        return Text("—", style="dim")
+    if row.last_remaining_fraction <= 0.001:  # noqa: PLR2004
+        return Text("$0.00 (0)", style="dim")
+    parts: list[str] = []
+    if row.est_unused_usd is not None:
+        parts.append(f"~{fmt_usd(row.est_unused_usd)}")
+    if row.est_unused_tokens is not None:
+        parts.append(f"(~{fmt_tokens(row.est_unused_tokens, exact=exact)})")
+    return Text(" ".join(parts), style="dim yellow")
+
+
+def _build_live_quota_panel(overview: QuotaOverview, *, tz: tzinfo, now_dt: datetime) -> Panel:
+    qp = overview.poll_status
+    live_grid = Table.grid(padding=(0, 2))
+    live_grid.add_column(style="bold", no_wrap=True)
+    live_grid.add_column(style="dim", no_wrap=True)
+    live_grid.add_column(no_wrap=True)
+    live_grid.add_column(no_wrap=True)
+    live_grid.add_column(style="dim", no_wrap=True)
+
+    if overview.live_buckets:
+        for b in overview.live_buckets:
+            win_tag = "Weekly" if b.window_type == "weekly" else ("5h" if b.window_type == "5h" else b.window_type)
+            if b.reset_time:
+                reset_dt = parse_utc_timestamp(b.reset_time)
+                secs_left = max(0, int((reset_dt - now_dt).total_seconds()))
+                reset_str = fmt_local_ts(b.reset_time, tz)
+                countdown = f"in {fmt_duration_compact(secs_left)}" if now_dt < reset_dt else "reset due"
+            else:
+                reset_str = "—"
+                countdown = "ready · untouched"
+            live_grid.add_row(b.group_name, win_tag, _fmt_quota_bar(b.remaining_fraction), reset_str, countdown)
+    else:
+        live_grid.add_row(Text("No live quota data cached yet.", style="dim"), "", "", "", "")
+
+    panel_body = Table.grid(padding=(0, 0))
+    panel_body.add_row(live_grid)
+    panel_body.add_row(Text(""))
+    checked_label = (
+        f"Last checked: {fmt_local_ts(qp.last_success_at, tz)}" if qp.last_success_at else "Last checked: never"
+    )
+    panel_body.add_row(Text(checked_label, style="dim"))
+    if qp.last_error:
+        fail_ts = fmt_local_ts(qp.last_attempt_at, tz)
+        panel_body.add_row(
+            Text(f"⚠ Last quota poll failed ({fail_ts}, {qp.consecutive_failures}x): {qp.last_error}", style="yellow"),
+        )
+    return Panel(panel_body, title="Live Quota", border_style="blue", expand=False)
+
+
+def _build_quota_cycles_table(
+    cycles: Sequence[QuotaCycleRow],
+    *,
+    tz: tzinfo,
+    exact: bool,
+    cost_detail: bool,
+    window_label: str,
+) -> Table:
+    table = Table(title=f"{window_label} Quota Cycles", box=box.SIMPLE_HEAVY)
+    table.add_column("Group", style="bold", no_wrap=True)
+    if window_label == "All":
+        table.add_column("Window", style="dim", no_wrap=True)
+    table.add_column("Ended", no_wrap=True)
+    table.add_column("Time Left / Status", no_wrap=True)
+    table.add_column("Left", justify="right", no_wrap=True)
+    table.add_column("Tokens", justify="right", no_wrap=True)
+    table.add_column("Est. Cost", justify="right", no_wrap=True)
+    table.add_column("Est. Unused", justify="right", no_wrap=True)
+    if cost_detail:
+        table.add_column("Implied 100%", justify="right", style="dim", no_wrap=True)
+
+    unattributed_total = 0
+    for row in cycles:
+        unattributed_total += row.unattributed_calls
+        left_pct = row.last_remaining_fraction * 100.0
+        pct_style = "green" if left_pct >= _QUOTA_MID_PCT else ("yellow" if left_pct >= _QUOTA_LOW_PCT else "red")
+        cells: list[str | Text] = [row.group_name]
+        if window_label == "All":
+            cells.append("Weekly" if row.window_type == "weekly" else row.window_type)
+        cells.extend(
+            [
+                fmt_local_ts(row.reset_time, tz),
+                _fmt_cycle_status(row),
+                Text(f"{left_pct:5.1f}%", style=pct_style),
+                fmt_tokens(row.totals.total_tokens, exact=exact),
+                fmt_cost(row.cost),
+                _fmt_unused_cell(row, exact=exact),
+            ],
+        )
+        if cost_detail:
+            cells.append(f"~{fmt_usd(row.implied_capacity_usd)}" if row.implied_capacity_usd is not None else "—")
+        table.add_row(*cells)
+
+    caption_parts = ["Unused estimates extrapolate linearly from each cycle's model mix & API cost (≥5% used)."]
+    if unattributed_total > 0:
+        caption_parts.append(f"{unattributed_total:,} unknown-model call(s) excluded from group totals.")
+    table.caption = " ".join(caption_parts)
+    return table
+
+
+def render_quota(
+    console: Console,
+    overview: QuotaOverview,
+    *,
+    tz: tzinfo,
+    exact: bool = False,
+    cost_detail: bool = False,
+    window_label: str = "Weekly",
+) -> None:
+    """Render live quota progress bars, warning banners, and recorded cycle history table."""
+    console.print(_build_live_quota_panel(overview, tz=tz, now_dt=utc_now()))
+    if not overview.cycles:
+        console.print("[yellow]No recorded quota cycles yet. Run `agy-tokens quota --refresh` to sample.[/yellow]")
+        return
+    console.print(
+        _build_quota_cycles_table(
+            overview.cycles,
+            tz=tz,
+            exact=exact,
+            cost_detail=cost_detail,
+            window_label=window_label,
+        ),
+    )
 
 
 def render_pricing_table(

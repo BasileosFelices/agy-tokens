@@ -5,14 +5,22 @@ import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 
 from agy_tokens.exceptions import StorageError
 from agy_tokens.projects import NO_PROJECT_ID, ProjectInfo
-from agy_tokens.time_utils import utc_now_iso
+from agy_tokens.time_utils import format_utc_iso, parse_utc_timestamp, utc_now_iso
 from agy_tokens.transcript import InvocationRecord
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+
+QUOTA_RESET_MATCH_TOLERANCE_SECONDS = 60
+QUOTA_SNAPSHOT_MIN_DELTA = 0.0005
+QUOTA_EXHAUSTED_EPS = 0.001
+_QUOTA_MAX_ERROR_LEN = 300
+_WEEKLY_WINDOW = timedelta(days=7)
+_FIVE_HOUR_WINDOW = timedelta(hours=5)
 
 _TITLE_PRIORITY: dict[str | None, int] = {
     None: 0,
@@ -78,6 +86,48 @@ CREATE INDEX IF NOT EXISTS idx_invocations_model ON invocations(model);
 CREATE INDEX IF NOT EXISTS idx_invocations_conv ON invocations(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_root ON conversations(root_conversation_id);
+
+CREATE TABLE IF NOT EXISTS quota_latest (
+    bucket_id TEXT PRIMARY KEY,
+    group_name TEXT NOT NULL,
+    bucket_name TEXT NOT NULL,
+    window_type TEXT NOT NULL,
+    models_description TEXT,
+    remaining_fraction REAL NOT NULL,
+    reset_time TEXT,
+    sampled_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quota_cycles (
+    bucket_id TEXT NOT NULL,
+    reset_time TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_type TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    bucket_name TEXT NOT NULL,
+    models_description TEXT,
+    first_sampled_at TEXT NOT NULL,
+    last_sampled_at TEXT NOT NULL,
+    first_remaining_fraction REAL NOT NULL,
+    last_remaining_fraction REAL NOT NULL,
+    min_remaining_fraction REAL NOT NULL,
+    exhausted_at TEXT,
+    sample_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (bucket_id, reset_time)
+);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sampled_at TEXT NOT NULL,
+    bucket_id TEXT NOT NULL,
+    reset_time TEXT,
+    window_type TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    remaining_fraction REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_cycles_window_reset ON quota_cycles(window_type, reset_time DESC);
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_bucket_reset_time ON quota_snapshots(bucket_id, reset_time, sampled_at);
 """
 
 
@@ -108,6 +158,29 @@ class SyncFileState:
     conversation_id: str
     file_size: int
     mtime_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaBucketSample:
+    """Single quota bucket reading parsed from `agy usage --json`."""
+
+    bucket_id: str
+    group_name: str
+    bucket_name: str
+    window_type: str
+    models_description: str | None
+    remaining_fraction: float
+    reset_time: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaPollStatus:
+    """Persisted status metadata for quota polling (including visible last error)."""
+
+    last_attempt_at: str | None = None
+    last_success_at: str | None = None
+    last_error: str | None = None
+    consecutive_failures: int = 0
 
 
 def open_db(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
@@ -454,3 +527,283 @@ def upsert_sync_state(conn: sqlite3.Connection, state: SyncFileState) -> None:
         """,
         (state.transcript_path, state.conversation_id, state.file_size, state.mtime_ns, utc_now_iso()),
     )
+
+
+def _compute_window_start(reset_time: str, window_type: str) -> str:
+    reset_dt = parse_utc_timestamp(reset_time)
+    duration = _WEEKLY_WINDOW if window_type == "weekly" else _FIVE_HOUR_WINDOW
+    return format_utc_iso(reset_dt - duration)
+
+
+def _find_matching_cycle_reset(
+    conn: sqlite3.Connection,
+    *,
+    bucket_id: str,
+    reset_time: str,
+) -> sqlite3.Row | None:
+    exact = conn.execute(
+        """
+        SELECT reset_time, first_sampled_at, last_sampled_at,
+               first_remaining_fraction, last_remaining_fraction,
+               min_remaining_fraction, exhausted_at, sample_count
+        FROM quota_cycles
+        WHERE bucket_id = ? AND reset_time = ?
+        """,
+        (bucket_id, reset_time),
+    ).fetchone()
+    if exact is not None:
+        return exact
+
+    target_dt = parse_utc_timestamp(reset_time)
+    lo = format_utc_iso(target_dt - timedelta(seconds=QUOTA_RESET_MATCH_TOLERANCE_SECONDS))
+    hi = format_utc_iso(target_dt + timedelta(seconds=QUOTA_RESET_MATCH_TOLERANCE_SECONDS))
+    candidates = conn.execute(
+        """
+        SELECT reset_time, first_sampled_at, last_sampled_at,
+               first_remaining_fraction, last_remaining_fraction,
+               min_remaining_fraction, exhausted_at, sample_count
+        FROM quota_cycles
+        WHERE bucket_id = ? AND reset_time >= ? AND reset_time <= ?
+        ORDER BY reset_time DESC
+        """,
+        (bucket_id, lo, hi),
+    ).fetchall()
+    if not candidates:
+        return None
+    return min(candidates, key=lambda r: abs((parse_utc_timestamp(str(r["reset_time"])) - target_dt).total_seconds()))
+
+
+def _set_schema_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+        (key, value),
+    )
+
+
+def load_quota_poll_status(conn: sqlite3.Connection) -> QuotaPollStatus:
+    """Load persisted quota poll timestamps, last error, and failure count from `schema_meta`."""
+    rows = conn.execute(
+        """
+        SELECT key, value FROM schema_meta
+        WHERE key IN (
+            'quota_last_attempt_at',
+            'quota_last_success_at',
+            'quota_last_error',
+            'quota_consecutive_failures'
+        )
+        """,
+    ).fetchall()
+    mapping = {str(r["key"]): str(r["value"]) for r in rows}
+    raw_failures = mapping.get("quota_consecutive_failures", "0")
+    try:
+        failures = max(int(raw_failures), 0)
+    except ValueError:
+        failures = 0
+    last_attempt = mapping.get("quota_last_attempt_at") or None
+    last_success = mapping.get("quota_last_success_at") or None
+    last_error = mapping.get("quota_last_error") or None
+    return QuotaPollStatus(
+        last_attempt_at=last_attempt,
+        last_success_at=last_success,
+        last_error=last_error,
+        consecutive_failures=failures,
+    )
+
+
+def record_quota_poll_failure(
+    conn: sqlite3.Connection,
+    *,
+    error_message: str,
+    attempted_at: str,
+) -> QuotaPollStatus:
+    """Record a failed quota poll in `schema_meta` while preserving `last_success_at`."""
+    prev = load_quota_poll_status(conn)
+    next_failures = prev.consecutive_failures + 1
+    trimmed = " ".join(error_message.split())[:_QUOTA_MAX_ERROR_LEN] or "Unknown quota poll failure"
+    _set_schema_meta(conn, "quota_last_attempt_at", attempted_at)
+    _set_schema_meta(conn, "quota_last_error", trimmed)
+    _set_schema_meta(conn, "quota_consecutive_failures", str(next_failures))
+    return QuotaPollStatus(
+        last_attempt_at=attempted_at,
+        last_success_at=prev.last_success_at,
+        last_error=trimmed,
+        consecutive_failures=next_failures,
+    )
+
+
+def record_quota_poll_success(
+    conn: sqlite3.Connection,
+    samples: Sequence[QuotaBucketSample],
+    *,
+    sampled_at: str,
+) -> tuple[int, int]:
+    """Upsert live quota readings, cycles, and deduplicated burndown snapshots.
+
+    Returns `(cycles_touched, snapshots_inserted)`.
+    """
+    cycles_touched = 0
+    snapshots_inserted = 0
+
+    for sample in samples:
+        conn.execute(
+            """
+            INSERT INTO quota_latest (
+                bucket_id, group_name, bucket_name, window_type,
+                models_description, remaining_fraction, reset_time, sampled_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bucket_id) DO UPDATE SET
+                group_name = excluded.group_name,
+                bucket_name = excluded.bucket_name,
+                window_type = excluded.window_type,
+                models_description = excluded.models_description,
+                remaining_fraction = excluded.remaining_fraction,
+                reset_time = excluded.reset_time,
+                sampled_at = excluded.sampled_at
+            """,
+            (
+                sample.bucket_id,
+                sample.group_name,
+                sample.bucket_name,
+                sample.window_type,
+                sample.models_description,
+                sample.remaining_fraction,
+                sample.reset_time,
+                sampled_at,
+            ),
+        )
+
+        canonical_reset = sample.reset_time
+        if sample.reset_time is not None:
+            existing_cycle = _find_matching_cycle_reset(
+                conn,
+                bucket_id=sample.bucket_id,
+                reset_time=sample.reset_time,
+            )
+            if existing_cycle is None:
+                window_start = _compute_window_start(sample.reset_time, sample.window_type)
+                exhausted_at = sampled_at if sample.remaining_fraction <= QUOTA_EXHAUSTED_EPS else None
+                conn.execute(
+                    """
+                    INSERT INTO quota_cycles (
+                        bucket_id, reset_time, window_start, window_type,
+                        group_name, bucket_name, models_description,
+                        first_sampled_at, last_sampled_at,
+                        first_remaining_fraction, last_remaining_fraction, min_remaining_fraction,
+                        exhausted_at, sample_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (
+                        sample.bucket_id,
+                        sample.reset_time,
+                        window_start,
+                        sample.window_type,
+                        sample.group_name,
+                        sample.bucket_name,
+                        sample.models_description,
+                        sampled_at,
+                        sampled_at,
+                        sample.remaining_fraction,
+                        sample.remaining_fraction,
+                        sample.remaining_fraction,
+                        exhausted_at,
+                    ),
+                )
+            else:
+                canonical_reset = str(existing_cycle["reset_time"])
+                ex_first_at = str(existing_cycle["first_sampled_at"])
+                ex_last_at = str(existing_cycle["last_sampled_at"])
+                ex_first_rem = float(existing_cycle["first_remaining_fraction"])
+                ex_last_rem = float(existing_cycle["last_remaining_fraction"])
+                ex_min_rem = float(existing_cycle["min_remaining_fraction"])
+                ex_exhausted_at = str(existing_cycle["exhausted_at"]) if existing_cycle["exhausted_at"] else None
+                ex_count = int(existing_cycle["sample_count"])
+
+                first_at, first_rem = (
+                    (sampled_at, sample.remaining_fraction) if sampled_at < ex_first_at else (ex_first_at, ex_first_rem)
+                )
+                last_at, last_rem = (
+                    (sampled_at, sample.remaining_fraction) if sampled_at >= ex_last_at else (ex_last_at, ex_last_rem)
+                )
+                min_rem = min(ex_min_rem, sample.remaining_fraction)
+                if sample.remaining_fraction <= QUOTA_EXHAUSTED_EPS:
+                    exhausted_at = (
+                        sampled_at if ex_exhausted_at is None or sampled_at < ex_exhausted_at else ex_exhausted_at
+                    )
+                else:
+                    exhausted_at = ex_exhausted_at
+
+                conn.execute(
+                    """
+                    UPDATE quota_cycles SET
+                        group_name = ?,
+                        bucket_name = ?,
+                        models_description = COALESCE(?, models_description),
+                        first_sampled_at = ?,
+                        last_sampled_at = ?,
+                        first_remaining_fraction = ?,
+                        last_remaining_fraction = ?,
+                        min_remaining_fraction = ?,
+                        exhausted_at = ?,
+                        sample_count = ?
+                    WHERE bucket_id = ? AND reset_time = ?
+                    """,
+                    (
+                        sample.group_name,
+                        sample.bucket_name,
+                        sample.models_description,
+                        first_at,
+                        last_at,
+                        first_rem,
+                        last_rem,
+                        min_rem,
+                        exhausted_at,
+                        ex_count + 1,
+                        sample.bucket_id,
+                        canonical_reset,
+                    ),
+                )
+            cycles_touched += 1
+
+        prev_snap = conn.execute(
+            """
+            SELECT reset_time, remaining_fraction
+            FROM quota_snapshots
+            WHERE bucket_id = ?
+            ORDER BY sampled_at DESC, id DESC
+            LIMIT 1
+            """,
+            (sample.bucket_id,),
+        ).fetchone()
+
+        should_insert = False
+        if prev_snap is None:
+            should_insert = True
+        else:
+            prev_reset = str(prev_snap["reset_time"]) if prev_snap["reset_time"] is not None else None
+            prev_rem = float(prev_snap["remaining_fraction"])
+            if prev_reset != canonical_reset or abs(sample.remaining_fraction - prev_rem) >= QUOTA_SNAPSHOT_MIN_DELTA:
+                should_insert = True
+
+        if should_insert:
+            conn.execute(
+                """
+                INSERT INTO quota_snapshots (
+                    sampled_at, bucket_id, reset_time, window_type, group_name, remaining_fraction
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sampled_at,
+                    sample.bucket_id,
+                    canonical_reset,
+                    sample.window_type,
+                    sample.group_name,
+                    sample.remaining_fraction,
+                ),
+            )
+            snapshots_inserted += 1
+
+    _set_schema_meta(conn, "quota_last_attempt_at", sampled_at)
+    _set_schema_meta(conn, "quota_last_success_at", sampled_at)
+    _set_schema_meta(conn, "quota_last_error", "")
+    _set_schema_meta(conn, "quota_consecutive_failures", "0")
+    return (cycles_touched, snapshots_inserted)

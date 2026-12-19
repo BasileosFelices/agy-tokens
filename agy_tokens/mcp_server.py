@@ -16,14 +16,18 @@ from agy_tokens.exceptions import DomainError
 from agy_tokens.pricing import PricingCatalog, PricingUpdateReport, load_pricing_catalog, update_pricing_cache
 from agy_tokens.queries import (
     QueryFilter,
+    QuotaOverview,
     SortOrder,
     query_by_conversation,
     query_by_day,
     query_by_model,
     query_by_project,
     query_conversation_detail,
+    query_quota_burndown,
+    query_quota_overview,
     query_summary,
 )
+from agy_tokens.quota import refresh_quota as poll_live_quota
 from agy_tokens.sync import SyncReport, sync_all
 from agy_tokens.time_utils import local_today, resolve_timezone, utc_now_iso
 
@@ -152,6 +156,100 @@ def _pricing_update_dict(report: PricingUpdateReport | None) -> dict[str, object
     }
 
 
+def _quota_overview_dict(overview: QuotaOverview, *, refresh_warning: str | None = None) -> dict[str, object]:
+    return {
+        "live_buckets": [
+            {
+                "bucket_id": b.bucket_id,
+                "group_key": b.group_key,
+                "group_name": b.group_name,
+                "bucket_name": b.bucket_name,
+                "window_type": b.window_type,
+                "models_description": b.models_description,
+                "remaining_fraction": b.remaining_fraction,
+                "remaining_pct": round(b.remaining_fraction * 100.0, 2),
+                "used_pct": round((1.0 - b.remaining_fraction) * 100.0, 2),
+                "reset_time": b.reset_time,
+                "sampled_at": b.sampled_at,
+            }
+            for b in overview.live_buckets
+        ],
+        "cycles": [
+            {
+                "bucket_id": c.bucket_id,
+                "group_key": c.group_key,
+                "group_name": c.group_name,
+                "bucket_name": c.bucket_name,
+                "window_type": c.window_type,
+                "window_start": c.window_start,
+                "reset_time": c.reset_time,
+                "first_sampled_at": c.first_sampled_at,
+                "last_sampled_at": c.last_sampled_at,
+                "first_remaining_fraction": c.first_remaining_fraction,
+                "last_remaining_fraction": c.last_remaining_fraction,
+                "min_remaining_fraction": c.min_remaining_fraction,
+                "exhausted_at": c.exhausted_at,
+                "sample_count": c.sample_count,
+                "status": c.status,
+                "time_left_seconds": c.time_left_seconds,
+                "unattributed_calls": c.unattributed_calls,
+                "est_unused_usd": round(c.est_unused_usd, 6) if c.est_unused_usd is not None else None,
+                "est_unused_tokens": c.est_unused_tokens,
+                "implied_capacity_usd": (
+                    round(c.implied_capacity_usd, 6) if c.implied_capacity_usd is not None else None
+                ),
+                **c.totals.to_dict(),
+                **c.cost.to_dict(),
+            }
+            for c in overview.cycles
+        ],
+        "poll_status": {
+            "last_attempt_at": overview.poll_status.last_attempt_at,
+            "last_success_at": overview.poll_status.last_success_at,
+            "last_error": overview.poll_status.last_error,
+            "consecutive_failures": overview.poll_status.consecutive_failures,
+        },
+        "active_burndown": (
+            {
+                "bucket_id": overview.active_burndown_key[0],
+                "reset_time": overview.active_burndown_key[1],
+                "window_start": overview.active_burndown_window_start,
+                "points": [
+                    {"sampled_at": p.sampled_at, "remaining_fraction": p.remaining_fraction}
+                    for p in overview.active_burndown
+                ],
+            }
+            if overview.active_burndown_key is not None
+            else None
+        ),
+        "refresh_warning": refresh_warning,
+    }
+
+
+def build_quota_burndown_payload(
+    config: AppConfig,
+    *,
+    bucket_id: str,
+    reset_time: str,
+) -> tuple[str, dict[str, object]]:
+    """Query burndown points for a single recorded quota cycle."""
+    conn = open_db(config.db_path, readonly=True)
+    try:
+        window_start, points = query_quota_burndown(conn, bucket_id=bucket_id, reset_time=reset_time)
+    finally:
+        conn.close()
+
+    plain_text = f"Quota burndown for {bucket_id} ({reset_time}): {len(points)} point(s)."
+    payload: dict[str, object] = {
+        "view": "quota_burndown",
+        "bucket_id": bucket_id,
+        "reset_time": reset_time,
+        "window_start": window_start,
+        "points": [{"sampled_at": p.sampled_at, "remaining_fraction": p.remaining_fraction} for p in points],
+    }
+    return plain_text, payload
+
+
 def build_dashboard_payload(
     config: AppConfig,
     *,
@@ -162,11 +260,18 @@ def build_dashboard_payload(
     sort_by: SortOrder = "recent",
     sync_first: bool = True,
     refresh_pricing: bool = False,
+    refresh_quota: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Query SQLite and assemble structured payload + plain-text fallback for the dashboard."""
     sync_report: SyncReport | None = None
     if sync_first or not config.db_path.is_file():
         sync_report = sync_all(config, force=False, use_api=True)
+
+    quota_refresh_warning: str | None = None
+    if refresh_quota:
+        q_res = poll_live_quota(config)
+        if not q_res.ok:
+            quota_refresh_warning = q_res.warning
 
     pricing_update: PricingUpdateReport | None = None
     if refresh_pricing:
@@ -200,6 +305,7 @@ def build_dashboard_payload(
             pricing=pricing,
         )
         spotlight = _build_spotlight(conn, flt=flt, pricing=pricing)
+        quota_overview = query_quota_overview(conn, pricing=pricing, window_type="weekly", limit=25)
         available_projects, available_models = _list_filter_choices(conn)
     finally:
         conn.close()
@@ -229,6 +335,7 @@ def build_dashboard_payload(
         "sync": _sync_report_dict(sync_report),
         "pricing": pricing.metadata_dict(),
         "pricing_updated": _pricing_update_dict(pricing_update),
+        "quota": _quota_overview_dict(quota_overview, refresh_warning=quota_refresh_warning),
         "spotlight": spotlight,
         "summary": {
             "totals": {**t.to_dict(), **summary.cost.to_dict()},
@@ -395,12 +502,12 @@ def open_token_tracker(
 @mcp.tool(
     name="query_usage",
     title="Query Token Usage",
-    description="Query filtered token usage aggregates or a single conversation breakdown from SQLite.",
+    description="Query filtered token usage aggregates, conversation breakdown, or quota burndown from SQLite.",
     meta=_APP_ONLY_META,
 )
 def query_usage(
     *,
-    view: Literal["dashboard", "conversation"] = "dashboard",
+    view: Literal["dashboard", "conversation", "quota_burndown"] = "dashboard",
     days: int = 14,
     project: str | None = None,
     model: str | None = None,
@@ -409,8 +516,11 @@ def query_usage(
     conversation_id: str | None = None,
     sync_first: bool = False,
     refresh_pricing: bool = False,
+    refresh_quota: bool = False,
+    bucket_id: str | None = None,
+    reset_time: str | None = None,
 ) -> types.CallToolResult:
-    """App-only data endpoint called by the UI iframe for live filtering, drill-down, sync, and pricing refresh."""
+    """App-only data endpoint called by the UI iframe for live filtering, drill-down, sync, and quota views."""
     cfg = load_config()
     try:
         if view == "conversation":
@@ -420,6 +530,15 @@ def query_usage(
                     is_error=True,
                 )
             text, payload = build_conversation_payload(cfg, conversation_id=conversation_id, rollup=rollup)
+        elif view == "quota_burndown":
+            if not bucket_id or not reset_time:
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(type="text", text="Error: bucket_id and reset_time are required."),
+                    ],
+                    is_error=True,
+                )
+            text, payload = build_quota_burndown_payload(cfg, bucket_id=bucket_id, reset_time=reset_time)
         else:
             text, payload = build_dashboard_payload(
                 cfg,
@@ -430,6 +549,7 @@ def query_usage(
                 sort_by=sort_by,
                 sync_first=sync_first,
                 refresh_pricing=refresh_pricing,
+                refresh_quota=refresh_quota,
             )
     except DomainError as exc:
         return types.CallToolResult(

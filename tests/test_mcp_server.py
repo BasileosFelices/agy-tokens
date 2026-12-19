@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from agy_tokens import pricing as pricing_mod
+from agy_tokens import quota as quota_mod
+from agy_tokens.db import QuotaBucketSample
 from agy_tokens.mcp_server import APP_URI, mcp, open_token_tracker, query_usage
 
 
@@ -139,3 +141,50 @@ def test_open_token_tracker_and_query_usage(tmp_path: Path, monkeypatch: pytest.
     # Missing conversation returns clean is_error without crashing
     missing = query_usage(view="conversation", conversation_id="deadbeef")
     assert missing.is_error is True
+
+
+def test_mcp_quota_payload_burndown_and_nonfatal_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_mcp_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        quota_mod,
+        "fetch_live_quota",
+        lambda **_kw: [
+            QuotaBucketSample(
+                "gemini-weekly",
+                "Gemini Models",
+                "Weekly Limit Remaining",
+                "weekly",
+                "Gemini Neon",
+                0.5,
+                "2026-12-22T14:00:00Z",
+            ),
+        ],
+    )
+
+    res = query_usage(sync_first=True, refresh_quota=True)
+    assert not res.is_error
+    assert res.structured_content is not None
+    q = res.structured_content["quota"]
+    assert len(q["live_buckets"]) == 1
+    assert len(q["cycles"]) == 1
+    assert q["active_burndown"]["bucket_id"] == "gemini-weekly"
+    assert q["refresh_warning"] is None
+
+    bd_res = query_usage(view="quota_burndown", bucket_id="gemini-weekly", reset_time="2026-12-22T14:00:00Z")
+    assert not bd_res.is_error
+    assert bd_res.structured_content is not None
+    assert bd_res.structured_content["view"] == "quota_burndown"
+    assert len(bd_res.structured_content["points"]) >= 2
+
+    # Quota refresh error must stay visible in warning/poll_status without failing dashboard.
+    def _fail(**_kw: object) -> list[QuotaBucketSample]:
+        raise quota_mod.QuotaError("cli offline")
+
+    monkeypatch.setattr(quota_mod, "fetch_live_quota", _fail)
+    warn_res = query_usage(refresh_quota=True)
+    assert not warn_res.is_error
+    assert warn_res.structured_content is not None
+    wq = warn_res.structured_content["quota"]
+    assert wq["refresh_warning"] == "cli offline"
+    assert wq["poll_status"]["last_error"] == "cli offline"
+    assert wq["poll_status"]["consecutive_failures"] == 1

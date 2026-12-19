@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from agy_tokens import hook
+from agy_tokens.config import load_config
 from agy_tokens.db import open_db
+from agy_tokens.quota import QuotaRefreshResult, maybe_spawn_quota_refresh
 
 
 def test_hook_main_syncs_and_returns_allow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -56,6 +58,7 @@ def test_hook_main_syncs_and_returns_allow(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
     monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_TOKENS_DISABLE_QUOTA_HOOK", "1")
     monkeypatch.setenv("ANTIGRAVITY_PROJECT_ID", "outside-of-project")
     monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
@@ -91,3 +94,60 @@ def test_hook_main_fails_open_on_malformed_stdin(monkeypatch: pytest.MonkeyPatch
 
     assert json.loads(stdout_buf.getvalue()) == {"decision": "allow"}
     assert "warning" in stderr_buf.getvalue()
+
+
+def test_maybe_spawn_quota_refresh_respects_disable_and_cooldown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spawned: list[list[str]] = []
+
+    def _fake_popen(cmd: list[str], **_kwargs: object) -> object:
+        spawned.append(cmd)
+        return object()
+
+    monkeypatch.setattr("agy_tokens.quota.subprocess.Popen", _fake_popen)
+
+    db_path = tmp_path / "usage.db"
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_TOKENS_DISABLE_QUOTA_HOOK", "1")
+    assert maybe_spawn_quota_refresh(load_config()) is False
+    assert spawned == []
+
+    monkeypatch.setenv("AGY_TOKENS_DISABLE_QUOTA_HOOK", "0")
+    monkeypatch.setenv("AGY_TOKENS_QUOTA_COOLDOWN", "300")
+    assert maybe_spawn_quota_refresh(load_config()) is True
+    assert len(spawned) == 1
+    assert "--refresh-quota" in spawned[0]
+    # Second call immediately hits cooldown.
+    assert maybe_spawn_quota_refresh(load_config()) is False
+    assert len(spawned) == 1
+
+
+def test_hook_refresh_quota_worker_logs_failure_without_allow_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "usage.db"
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setattr("sys.argv", ["agy-tokens-hook", "--refresh-quota"])
+    monkeypatch.setattr(
+        "agy_tokens.quota.refresh_quota",
+        lambda _cfg: QuotaRefreshResult(
+            ok=False,
+            sampled_at="2026-12-19T12:00:00Z",
+            buckets_seen=0,
+            cycles_touched=0,
+            snapshots_inserted=0,
+            warning="agy missing",
+        ),
+    )
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", stdout_buf)
+    monkeypatch.setattr("sys.stderr", stderr_buf)
+
+    hook.main()
+
+    assert stdout_buf.getvalue() == ""
+    assert "quota warning" in stderr_buf.getvalue()
+    assert "agy missing" in stderr_buf.getvalue()

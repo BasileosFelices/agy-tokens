@@ -24,6 +24,8 @@ from agy_tokens.pricing import (
 )
 from agy_tokens.queries import (
     QueryFilter,
+    QuotaGroupFilter,
+    QuotaWindowFilter,
     SortOrder,
     query_by_conversation,
     query_by_day,
@@ -31,8 +33,10 @@ from agy_tokens.queries import (
     query_by_project,
     query_conversation_detail,
     query_db_info,
+    query_quota_overview,
     query_summary,
 )
+from agy_tokens.quota import refresh_quota
 from agy_tokens.render import (
     OutputFormat,
     render_conversation_detail,
@@ -42,6 +46,7 @@ from agy_tokens.render import (
     render_models,
     render_pricing_table,
     render_projects,
+    render_quota,
     render_summary,
     write_csv,
     write_json,
@@ -760,6 +765,7 @@ def show(
 def sync(
     force: Annotated[bool, typer.Option("--force", help="Re-parse all transcripts even if unchanged.")] = False,
     no_api: Annotated[bool, typer.Option("--no-api", help="Skip ConversationService metadata lookup.")] = False,
+    no_quota: Annotated[bool, typer.Option("--no-quota", help="Skip live quota refresh.")] = False,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress human-readable sync summary.")] = False,
     db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
 ) -> None:
@@ -776,6 +782,214 @@ def sync(
                 f"{report.invocations_updated:,} updated invocations "
                 f"(API metadata: {report.api_enriched}, bad lines: {report.bad_lines}) "
                 f"in [dim]{cfg.db_path}[/dim]",
+            )
+        if not no_quota:
+            q_res = refresh_quota(cfg)
+            if q_res.ok and not quiet:
+                _stderr_console.print(
+                    f"[green]Quota updated[/green]: {q_res.buckets_seen} buckets "
+                    f"({q_res.snapshots_inserted} new snapshot(s))",
+                )
+            elif not q_res.ok and not quiet:
+                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh skipped: {q_res.warning}")
+
+    _run_guarded(_exec)
+
+
+def _has_cached_quota(db_path: Path) -> bool:
+    if not db_path.is_file():
+        return False
+    conn = open_db(db_path, readonly=True)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quota_latest'",
+        ).fetchone()
+        if exists is None:
+            return False
+        return conn.execute("SELECT COUNT(*) FROM quota_latest").fetchone()[0] > 0
+    finally:
+        conn.close()
+
+
+@app.command()
+def quota(
+    *,
+    refresh: Annotated[
+        bool | None,
+        typer.Option(
+            "--refresh/--no-refresh",
+            "-r",
+            help="Poll `agy usage --json` first (default: auto-refresh only when no quota data is cached).",
+        ),
+    ] = None,
+    group: Annotated[
+        QuotaGroupFilter,
+        typer.Option("--group", "-g", help="Filter cycles by model group: all, gemini, or 3p."),
+    ] = "all",
+    window: Annotated[
+        QuotaWindowFilter,
+        typer.Option("--window", "-w", help="Cycle window type: weekly, 5h, or all."),
+    ] = "weekly",
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Max cycles to show (0 for all).")] = 20,
+    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    exact: Annotated[
+        bool,
+        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
+    ] = False,
+    costs: Annotated[
+        bool,
+        typer.Option("--costs", "-c", help="Show implied 100% weekly capacity estimate."),
+    ] = False,
+    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+) -> None:
+    """Show live quota limits and recorded weekly/5h cycle history with unused-quota estimates."""
+
+    def _exec() -> None:
+        if limit < 0:
+            raise ValidationError("--limit must be 0 or a positive integer.")
+        cfg = load_config(db_override=db, tz_override=tz)
+        pricing = load_pricing_catalog(cfg.pricing_path)
+        tz_info = resolve_timezone(tz or cfg.timezone_name)
+
+        should_refresh = refresh if refresh is not None else not _has_cached_quota(cfg.db_path)
+        refresh_warning: str | None = None
+        if should_refresh:
+            q_res = refresh_quota(cfg)
+            if not q_res.ok:
+                refresh_warning = q_res.warning
+                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh failed: {q_res.warning}")
+
+        if not cfg.db_path.is_file():
+            raise ValidationError(
+                f"Database not found at {cfg.db_path}. Run `agy-tokens sync` or `agy-tokens quota --refresh` first.",
+            )
+
+        conn = open_db(cfg.db_path, readonly=True)
+        try:
+            overview = query_quota_overview(conn, pricing=pricing, window_type=window, group=group, limit=limit)
+        finally:
+            conn.close()
+
+        if fmt == "json":
+            write_json(
+                {
+                    "live_buckets": [
+                        {
+                            "bucket_id": b.bucket_id,
+                            "group_key": b.group_key,
+                            "group_name": b.group_name,
+                            "bucket_name": b.bucket_name,
+                            "window_type": b.window_type,
+                            "models_description": b.models_description,
+                            "remaining_fraction": b.remaining_fraction,
+                            "remaining_pct": round(b.remaining_fraction * 100.0, 2),
+                            "used_pct": round((1.0 - b.remaining_fraction) * 100.0, 2),
+                            "reset_time": b.reset_time,
+                            "sampled_at": b.sampled_at,
+                        }
+                        for b in overview.live_buckets
+                    ],
+                    "cycles": [
+                        {
+                            "bucket_id": c.bucket_id,
+                            "group_key": c.group_key,
+                            "group_name": c.group_name,
+                            "bucket_name": c.bucket_name,
+                            "window_type": c.window_type,
+                            "window_start": c.window_start,
+                            "reset_time": c.reset_time,
+                            "first_sampled_at": c.first_sampled_at,
+                            "last_sampled_at": c.last_sampled_at,
+                            "first_remaining_fraction": c.first_remaining_fraction,
+                            "last_remaining_fraction": c.last_remaining_fraction,
+                            "min_remaining_fraction": c.min_remaining_fraction,
+                            "exhausted_at": c.exhausted_at,
+                            "sample_count": c.sample_count,
+                            "status": c.status,
+                            "time_left_seconds": c.time_left_seconds,
+                            "unattributed_calls": c.unattributed_calls,
+                            "est_unused_usd": round(c.est_unused_usd, 6) if c.est_unused_usd is not None else None,
+                            "est_unused_tokens": c.est_unused_tokens,
+                            "implied_capacity_usd": (
+                                round(c.implied_capacity_usd, 6) if c.implied_capacity_usd is not None else None
+                            ),
+                            **c.totals.to_dict(),
+                            **c.cost.to_dict(),
+                        }
+                        for c in overview.cycles
+                    ],
+                    "poll_status": {
+                        "last_attempt_at": overview.poll_status.last_attempt_at,
+                        "last_success_at": overview.poll_status.last_success_at,
+                        "last_error": overview.poll_status.last_error,
+                        "consecutive_failures": overview.poll_status.consecutive_failures,
+                    },
+                    "refresh_warning": refresh_warning,
+                    "burndown": (
+                        {
+                            "bucket_id": overview.active_burndown_key[0],
+                            "reset_time": overview.active_burndown_key[1],
+                            "window_start": overview.active_burndown_window_start,
+                            "points": [
+                                {"sampled_at": p.sampled_at, "remaining_fraction": p.remaining_fraction}
+                                for p in overview.active_burndown
+                            ],
+                        }
+                        if overview.active_burndown_key is not None
+                        else None
+                    ),
+                },
+            )
+        elif fmt == "csv":
+            write_csv(
+                [
+                    "bucket_id",
+                    "group_name",
+                    "window_type",
+                    "window_start",
+                    "reset_time",
+                    "status",
+                    "time_left_seconds",
+                    "remaining_pct",
+                    "calls",
+                    "total_tokens",
+                    "est_cost_usd",
+                    "est_unused_usd",
+                    "est_unused_tokens",
+                    "implied_capacity_usd",
+                    "exhausted_at",
+                ],
+                [
+                    [
+                        c.bucket_id,
+                        c.group_name,
+                        c.window_type,
+                        c.window_start,
+                        c.reset_time,
+                        c.status,
+                        c.time_left_seconds if c.time_left_seconds is not None else "",
+                        round(c.last_remaining_fraction * 100.0, 2),
+                        c.totals.calls,
+                        c.totals.total_tokens,
+                        round(c.cost.total_usd, 6) if c.cost.has_priced else "",
+                        round(c.est_unused_usd, 6) if c.est_unused_usd is not None else "",
+                        c.est_unused_tokens if c.est_unused_tokens is not None else "",
+                        round(c.implied_capacity_usd, 6) if c.implied_capacity_usd is not None else "",
+                        c.exhausted_at or "",
+                    ]
+                    for c in overview.cycles
+                ],
+            )
+        else:
+            window_label = "Weekly" if window == "weekly" else ("5-Hour" if window == "5h" else "All")
+            render_quota(
+                _stdout_console,
+                overview,
+                tz=tz_info,
+                exact=exact,
+                cost_detail=costs,
+                window_label=window_label,
             )
 
     _run_guarded(_exec)
@@ -818,6 +1032,16 @@ def info(
                     "hooks_file": str(db_info.hooks_file),
                     "hook_configured": db_info.hook_configured,
                     "pricing": pricing.metadata_dict(),
+                    "quota": {
+                        "cycles": db_info.quota_cycles,
+                        "snapshots": db_info.quota_snapshots,
+                        "poll_status": {
+                            "last_attempt_at": db_info.quota_poll_status.last_attempt_at,
+                            "last_success_at": db_info.quota_poll_status.last_success_at,
+                            "last_error": db_info.quota_poll_status.last_error,
+                            "consecutive_failures": db_info.quota_poll_status.consecutive_failures,
+                        },
+                    },
                 },
             )
         else:

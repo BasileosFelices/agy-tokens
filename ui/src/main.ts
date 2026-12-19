@@ -70,6 +70,70 @@ interface ConversationRow extends TokenTotals {
   last_seen_at: string | null;
 }
 
+interface QuotaLiveBucket {
+  bucket_id: string;
+  group_key: 'gemini' | '3p' | null;
+  group_name: string;
+  bucket_name: string;
+  window_type: string;
+  models_description: string | null;
+  remaining_fraction: number;
+  remaining_pct: number;
+  used_pct: number;
+  reset_time: string | null;
+  sampled_at: string;
+}
+
+interface QuotaCycleRow extends TokenTotals {
+  bucket_id: string;
+  group_key: 'gemini' | '3p' | null;
+  group_name: string;
+  bucket_name: string;
+  window_type: string;
+  window_start: string;
+  reset_time: string;
+  first_sampled_at: string;
+  last_sampled_at: string;
+  first_remaining_fraction: number;
+  last_remaining_fraction: number;
+  min_remaining_fraction: number;
+  exhausted_at: string | null;
+  sample_count: number;
+  status: 'active' | 'active_exhausted' | 'ended' | 'ended_exhausted';
+  time_left_seconds: number | null;
+  unattributed_calls: number;
+  est_unused_usd: number | null;
+  est_unused_tokens: number | null;
+  implied_capacity_usd: number | null;
+}
+
+interface QuotaPollStatus {
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+}
+
+interface QuotaBurndownPoint {
+  sampled_at: string;
+  remaining_fraction: number;
+}
+
+interface QuotaBurndownPayload {
+  bucket_id: string;
+  reset_time: string;
+  window_start: string | null;
+  points: QuotaBurndownPoint[];
+}
+
+interface QuotaOverviewPayload {
+  live_buckets: QuotaLiveBucket[];
+  cycles: QuotaCycleRow[];
+  poll_status: QuotaPollStatus;
+  active_burndown: QuotaBurndownPayload | null;
+  refresh_warning: string | null;
+}
+
 interface DashboardPayload {
   view: 'dashboard';
   version: string;
@@ -97,6 +161,7 @@ interface DashboardPayload {
     rates_changed: number;
     overrides_preserved: number;
   } | null;
+  quota?: QuotaOverviewPayload;
   summary: {
     totals: TokenTotals;
     root_conversations: number;
@@ -138,7 +203,9 @@ interface ConversationDetailPayload {
   >;
 }
 
-type ActiveTab = 'conversations' | 'projects' | 'models' | 'days';
+type ActiveTab = 'conversations' | 'projects' | 'models' | 'days' | 'quota';
+
+const QUOTA_STALE_MS = 5 * 60 * 1000;
 
 const state: {
   dashboard: DashboardPayload | null;
@@ -155,6 +222,11 @@ const state: {
   search: string;
   busy: boolean;
   pricingBusy: boolean;
+  quotaBusy: boolean;
+  quotaGroupFilter: 'all' | 'gemini' | '3p';
+  selectedCycleKey: string | null;
+  burndownCache: Record<string, QuotaBurndownPayload>;
+  autoQuotaTriggered: boolean;
   error: string | null;
   activeDayIdx: number | null;
 } = {
@@ -172,6 +244,11 @@ const state: {
   search: '',
   busy: false,
   pricingBusy: false,
+  quotaBusy: false,
+  quotaGroupFilter: 'all',
+  selectedCycleKey: null,
+  burndownCache: {},
+  autoQuotaTriggered: false,
   error: null,
   activeDayIdx: null,
 };
@@ -304,9 +381,122 @@ function applyHostContext(ctx: ReturnType<App['getHostContext']>): void {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
-async function fetchDashboard(syncFirst = false, refreshPricing = false): Promise<void> {
+function fmtDurationCompact(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return '—';
+  const total = Math.max(0, Math.floor(seconds));
+  if (total < 60) return '<1m';
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+function quotaToneClass(remainingFraction: number): string {
+  const pct = remainingFraction * 100;
+  if (pct >= 50) return 'quota-ok';
+  if (pct >= 20) return 'quota-warn';
+  return 'quota-low';
+}
+
+function cycleCacheKey(bucketId: string, resetTime: string): string {
+  return `${bucketId}::${resetTime}`;
+}
+
+function cacheQuotaBurndown(q?: QuotaOverviewPayload): void {
+  if (!q?.active_burndown) return;
+  const key = cycleCacheKey(q.active_burndown.bucket_id, q.active_burndown.reset_time);
+  state.burndownCache[key] = q.active_burndown;
+  if (!state.selectedCycleKey) {
+    state.selectedCycleKey = key;
+  }
+}
+
+function maybeAutoRefreshQuota(q?: QuotaOverviewPayload): void {
+  if (state.autoQuotaTriggered || !q) return;
+  const lastAttempt = q.poll_status.last_attempt_at;
+  const isEmpty = q.live_buckets.length === 0;
+  const isStale = !lastAttempt || Date.now() - Date.parse(lastAttempt) > QUOTA_STALE_MS;
+  if (isEmpty || isStale) {
+    state.autoQuotaTriggered = true;
+    void fetchQuotaRefresh();
+  }
+}
+
+async function fetchQuotaRefresh(): Promise<void> {
+  if (state.quotaBusy) return;
+  state.quotaBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'query_usage',
+      arguments: {
+        view: 'dashboard',
+        days: state.days,
+        project: state.project || null,
+        model: state.model || null,
+        rollup: state.rollup,
+        sort_by: state.sortBy,
+        sync_first: false,
+        refresh_quota: true,
+      },
+    });
+    if (!res.isError && res.structuredContent) {
+      const dash = res.structuredContent as unknown as DashboardPayload;
+      state.dashboard = dash;
+      cacheQuotaBurndown(dash.quota);
+    } else if (res.isError) {
+      const msg = res.content?.find((c) => c.type === 'text')?.text ?? 'Quota refresh failed.';
+      state.error = msg;
+    }
+  } catch (err) {
+    state.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.quotaBusy = false;
+    render();
+  }
+}
+
+async function fetchCycleBurndown(bucketId: string, resetTime: string): Promise<void> {
+  const key = cycleCacheKey(bucketId, resetTime);
+  state.selectedCycleKey = key;
+  if (state.burndownCache[key]) {
+    render();
+    return;
+  }
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'query_usage',
+      arguments: {
+        view: 'quota_burndown',
+        bucket_id: bucketId,
+        reset_time: resetTime,
+      },
+    });
+    if (!res.isError && res.structuredContent) {
+      const payload = res.structuredContent as unknown as QuotaBurndownPayload;
+      state.burndownCache[key] = payload;
+      render();
+    }
+  } catch {
+    // Non-fatal: table still shows all cycle stats even if burndown fails to load.
+  }
+}
+
+function fmtCountdownForReset(resetTime: string | null): string {
+  if (!resetTime) return 'Ready · 100%';
+  const diffSec = Math.floor((Date.parse(resetTime) - Date.now()) / 1000);
+  if (Number.isNaN(diffSec)) return '—';
+  if (diffSec <= 0) return 'reset due';
+  return `resets in ${fmtDurationCompact(diffSec)}`;
+}
+
+async function fetchDashboard(syncFirst = false, refreshPricing = false, refreshQuota = false): Promise<void> {
   state.busy = true;
   if (refreshPricing) state.pricingBusy = true;
+  if (refreshQuota) state.quotaBusy = true;
   state.error = null;
   render();
   try {
@@ -321,6 +511,7 @@ async function fetchDashboard(syncFirst = false, refreshPricing = false): Promis
         sort_by: state.sortBy,
         sync_first: syncFirst,
         refresh_pricing: refreshPricing,
+        refresh_quota: refreshQuota,
       },
     });
     if (res.isError) {
@@ -330,12 +521,14 @@ async function fetchDashboard(syncFirst = false, refreshPricing = false): Promis
       state.dashboard = res.structuredContent as unknown as DashboardPayload;
       state.detail = null;
       state.activeDayIdx = null;
+      cacheQuotaBurndown(state.dashboard.quota);
     }
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
     state.busy = false;
     state.pricingBusy = false;
+    state.quotaBusy = false;
     render();
   }
 }
@@ -532,7 +725,277 @@ function renderPricingBar(data: DashboardPayload, unpricedCalls: number): string
   </div>`;
 }
 
+function renderQuotaStrip(q?: QuotaOverviewPayload): string {
+  if (!q) return '';
+  const weekly = q.live_buckets.filter((b) => b.window_type === 'weekly');
+  const hasErr = Boolean(q.poll_status.last_error || q.refresh_warning);
+  if (weekly.length === 0 && !hasErr) return '';
+
+  const chips = weekly
+    .map((b) => {
+      const pct = Math.round(b.remaining_fraction * 100);
+      const tone = quotaToneClass(b.remaining_fraction);
+      const shortGroup = b.group_key === 'gemini' ? 'Gemini' : b.group_key === '3p' ? 'Claude & GPT' : b.group_name;
+      return `<button class="quota-chip" type="button" data-open-quota="1" title="Open Quota tab">
+        <span class="quota-chip-label">${esc(shortGroup)} Weekly</span>
+        <span class="quota-mini-bar"><span class="quota-mini-fill ${tone}" style="width:${Math.max(0, Math.min(100, pct))}%"></span></span>
+        <span class="quota-chip-pct ${tone}">${pct}%</span>
+        <span class="c-muted">${esc(fmtCountdownForReset(b.reset_time))}</span>
+      </button>`;
+    })
+    .join('');
+
+  const warnPill = hasErr
+    ? `<button class="quota-warn-pill" type="button" data-open-quota="1" title="${esc(q.refresh_warning || q.poll_status.last_error || '')}">⚠ Quota poll warning</button>`
+    : '';
+
+  return `<div class="quota-strip">${chips}${warnPill}</div>`;
+}
+
+function fmtCycleStatusBadge(c: QuotaCycleRow): string {
+  const dur = fmtDurationCompact(c.time_left_seconds);
+  if (c.status === 'active') return `<span class="quota-status quota-ok">${esc(dur)} left</span>`;
+  if (c.status === 'active_exhausted') return `<span class="quota-status quota-low">Hit 0% · ${esc(dur)}</span>`;
+  if (c.status === 'ended_exhausted') return `<span class="quota-status quota-warn">Hit 0% · ${esc(dur)} early</span>`;
+  return `<span class="quota-status c-muted">Ended</span>`;
+}
+
+function fmtUnusedSummary(c: QuotaCycleRow): string {
+  if (c.est_unused_usd === null && c.est_unused_tokens === null) return '<span class="c-muted">—</span>';
+  if (c.last_remaining_fraction <= 0.001) return '<span class="c-muted">$0.00 (0)</span>';
+  const parts: string[] = [];
+  if (c.est_unused_usd !== null) parts.push(`~${fmtUsd(c.est_unused_usd)}`);
+  if (c.est_unused_tokens !== null) parts.push(`<span class="c-muted">(~${fmtTokens(c.est_unused_tokens)})</span>`);
+  return parts.join(' ');
+}
+
+function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndownPayload | undefined): string {
+  if (!cycle) return '';
+  const startMs = Date.parse(bd?.window_start || cycle.window_start);
+  const endMs = Date.parse(cycle.reset_time);
+  const spanMs = Math.max(1, endMs - startMs);
+
+  const rawPoints: QuotaBurndownPoint[] =
+    bd && bd.points.length > 0
+      ? bd.points
+      : [
+          {sampled_at: cycle.window_start, remaining_fraction: 1},
+          {sampled_at: cycle.last_sampled_at, remaining_fraction: cycle.last_remaining_fraction},
+        ];
+
+  const W = 680;
+  const H = 172;
+  const padL = 38;
+  const padR = 14;
+  const padT = 12;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const toX = (ms: number) => padL + Math.max(0, Math.min(1, (ms - startMs) / spanMs)) * plotW;
+  const toY = (frac: number) => padT + (1 - Math.max(0, Math.min(1, frac))) * plotH;
+
+  const pts = rawPoints
+    .map((p) => {
+      const ms = Date.parse(p.sampled_at);
+      return {
+        x: toX(ms),
+        y: toY(p.remaining_fraction),
+        ms,
+        sampled_at: p.sampled_at,
+        frac: p.remaining_fraction,
+      };
+    })
+    .sort((a, b) => a.ms - b.ms);
+
+  const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const lastPt = pts[pts.length - 1];
+  const firstPt = pts[0];
+  const areaPath =
+    pts.length > 1
+      ? `${linePath} L${lastPt.x.toFixed(1)},${(padT + plotH).toFixed(1)} L${firstPt.x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`
+      : '';
+
+  const nowMs = Date.now();
+  const showNow = nowMs >= startMs && nowMs <= endMs;
+  const nowX = toX(nowMs);
+
+  const gridLines = [1, 0.75, 0.5, 0.25, 0]
+    .map((frac) => {
+      const y = toY(frac).toFixed(1);
+      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" class="bd-grid" />
+        <text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" class="bd-label">${Math.round(frac * 100)}%</text>`;
+    })
+    .join('');
+
+  const dotCircles = pts
+    .map((p, idx) => {
+      const pct = (p.frac * 100).toFixed(1);
+      const used = ((1 - p.frac) * 100).toFixed(1);
+      return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${idx === pts.length - 1 ? 3.5 : 2.5}" class="bd-dot" data-bd-ts="${esc(fmtShortDate(p.sampled_at))}" data-bd-rem="${pct}" data-bd-used="${used}" />`;
+    })
+    .join('');
+
+  const statusTag = cycle.status === 'active' || cycle.status === 'active_exhausted' ? 'Active cycle' : `Ended ${fmtShortDate(cycle.reset_time)}`;
+  const defaultReadout = `${fmtShortDate(lastPt.sampled_at)} · ${(lastPt.frac * 100).toFixed(1)}% left · ${((1 - lastPt.frac) * 100).toFixed(1)}% used`;
+
+  return `<section class="burndown-section">
+    <div class="chart-header">
+      <div class="chart-title-group">
+        <span class="section-title">Burndown · ${esc(cycle.group_name)}</span>
+        <span class="chart-peak">${esc(statusTag)}</span>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="bd-swatch-line"></span>Remaining %</span>
+        <span class="legend-item"><span class="bd-swatch-pace"></span>Even pace</span>
+      </div>
+    </div>
+    <svg class="burndown-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Weekly quota burndown chart">
+      ${gridLines}
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT + plotH}" class="bd-pace" />
+      ${areaPath ? `<path d="${areaPath}" class="bd-area" />` : ''}
+      <path d="${linePath}" class="bd-line" />
+      ${showNow ? `<line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" class="bd-now" /><text x="${nowX.toFixed(1)}" y="${padT + 9}" text-anchor="${nowX > W - 50 ? 'end' : 'start'}" dx="${nowX > W - 50 ? -3 : 3}" class="bd-now-label">Now</text>` : ''}
+      ${dotCircles}
+      <text x="${padL}" y="${H - 6}" text-anchor="start" class="bd-label">${esc(fmtShortDate(cycle.window_start).slice(5, 10))}</text>
+      <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" class="bd-label">7-day window</text>
+      <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="bd-label">${esc(fmtShortDate(cycle.reset_time).slice(5, 10))}</text>
+    </svg>
+    <div class="chart-readout" id="bd-readout">${esc(defaultReadout)}</div>
+  </section>`;
+}
+
+function renderQuotaTab(data: DashboardPayload): string {
+  const q = data.quota;
+  if (!q) {
+    return `<div class="empty-state">Quota tracking unavailable.</div>`;
+  }
+
+  const activeWarning = q.refresh_warning || q.poll_status.last_error;
+  const warnBanner = activeWarning
+    ? `<div class="warning-banner">
+        <div>
+          <strong>⚠ Quota poll failed</strong>
+          ${q.poll_status.last_attempt_at ? `<span class="c-muted"> (${esc(fmtShortDate(q.poll_status.last_attempt_at))}${q.poll_status.consecutive_failures > 1 ? `, ${q.poll_status.consecutive_failures}x` : ''})</span>` : ''}:
+          ${esc(activeWarning)}
+        </div>
+        <button class="btn" id="btn-retry-quota" ${state.quotaBusy ? 'disabled' : ''}>${state.quotaBusy ? 'Retrying…' : '↻ Retry'}</button>
+      </div>`
+    : '';
+
+  const groupsMap = new Map<string, QuotaLiveBucket[]>();
+  for (const b of q.live_buckets) {
+    const arr = groupsMap.get(b.group_name) ?? [];
+    arr.push(b);
+    groupsMap.set(b.group_name, arr);
+  }
+
+  const cardsHtml =
+    groupsMap.size > 0
+      ? `<div class="quota-cards">${Array.from(groupsMap.entries())
+          .map(
+            ([gName, buckets]) => `<div class="quota-card">
+            <div class="quota-card-title">${esc(gName)}</div>
+            ${buckets
+              .map((b) => {
+                const winLabel = b.window_type === 'weekly' ? 'Weekly' : b.window_type === '5h' ? '5-hour' : b.window_type;
+                const pct = b.remaining_fraction * 100;
+                const tone = quotaToneClass(b.remaining_fraction);
+                return `<div class="quota-meter">
+                  <div class="quota-meter-head">
+                    <span class="quota-meter-name">${esc(winLabel)}</span>
+                    <span class="quota-meter-val ${tone}">${pct.toFixed(1)}% left</span>
+                  </div>
+                  <div class="quota-bar-bg"><div class="quota-bar-fill ${tone}" style="width:${Math.max(0, Math.min(100, pct)).toFixed(1)}%"></div></div>
+                  <div class="quota-meter-meta">
+                    <span>${b.reset_time ? `Resets ${esc(fmtShortDate(b.reset_time))}` : 'Untouched · full quota'}</span>
+                    <span>${esc(fmtCountdownForReset(b.reset_time))}</span>
+                  </div>
+                </div>`;
+              })
+              .join('')}
+          </div>`,
+          )
+          .join('')}</div>`
+      : `<div class="empty-state">No live quota data cached yet. Click <strong>Refresh quota</strong> to poll <code>agy usage --json</code>.</div>`;
+
+  const filteredCycles =
+    state.quotaGroupFilter === 'all'
+      ? q.cycles
+      : q.cycles.filter((c) => c.group_key === state.quotaGroupFilter);
+
+  const selectedCycle =
+    filteredCycles.find((c) => cycleCacheKey(c.bucket_id, c.reset_time) === state.selectedCycleKey) ??
+    filteredCycles[0] ??
+    q.cycles[0];
+  const selectedBd = selectedCycle
+    ? state.burndownCache[cycleCacheKey(selectedCycle.bucket_id, selectedCycle.reset_time)]
+    : undefined;
+
+  const lastChecked = q.poll_status.last_success_at
+    ? `Last checked ${fmtShortDate(q.poll_status.last_success_at)}`
+    : 'Not polled yet';
+
+  const cyclesTable =
+    filteredCycles.length > 0
+      ? `<div class="table-wrap"><table>
+          <thead><tr>
+            <th>Group</th>
+            <th>Ended</th>
+            <th>Time Left</th>
+            <th class="num">Left</th>
+            <th class="num">Tokens</th>
+            <th class="num">Est. Cost</th>
+            <th class="num">Est. Unused</th>
+            <th class="num">Implied 100%</th>
+          </tr></thead>
+          <tbody>${filteredCycles
+            .map((c) => {
+              const key = cycleCacheKey(c.bucket_id, c.reset_time);
+              const isSelected = selectedCycle && cycleCacheKey(selectedCycle.bucket_id, selectedCycle.reset_time) === key;
+              const tone = quotaToneClass(c.last_remaining_fraction);
+              return `<tr class="clickable-row ${isSelected ? 'is-selected-row' : ''}" data-cycle-bucket="${esc(c.bucket_id)}" data-cycle-reset="${esc(c.reset_time)}">
+                <td>${esc(c.group_name)}</td>
+                <td class="mono">${esc(fmtShortDate(c.reset_time))}</td>
+                <td>${fmtCycleStatusBadge(c)}</td>
+                <td class="num ${tone}">${(c.last_remaining_fraction * 100).toFixed(1)}%</td>
+                <td class="num num-primary">${fmtTokens(c.total_tokens)}</td>
+                <td class="num num-cost" title="${esc(costTooltip(c))}">${fmtCost(c)}</td>
+                <td class="num">${fmtUnusedSummary(c)}</td>
+                <td class="num c-muted">${c.implied_capacity_usd !== null ? `~${fmtUsd(c.implied_capacity_usd)}` : '—'}</td>
+              </tr>`;
+            })
+            .join('')}</tbody>
+        </table></div>
+        <div class="pricing-bar"><span class="c-muted">Unused estimates extrapolate linearly from each cycle's model mix &amp; API cost (≥5% used). Click a row to view its burndown curve.</span></div>`
+      : `<div class="empty-state">No recorded weekly cycles match this filter yet.</div>`;
+
+  return `<div class="quota-panel">
+    ${warnBanner}
+    <div class="quota-panel-head">
+      <span class="c-muted">${esc(lastChecked)}</span>
+      <button class="btn" id="btn-refresh-quota" ${state.quotaBusy ? 'disabled' : ''}>${state.quotaBusy ? 'Refreshing…' : '↻ Refresh quota'}</button>
+    </div>
+    ${cardsHtml}
+    ${renderBurndownChart(selectedCycle, selectedBd)}
+    <div class="sub-section">
+      <div class="chart-header">
+        <span class="section-title">Weekly Quota Cycles (${filteredCycles.length})</span>
+        <div class="segmented">
+          <button class="seg-btn ${state.quotaGroupFilter === 'all' ? 'active' : ''}" data-quota-group="all">All</button>
+          <button class="seg-btn ${state.quotaGroupFilter === 'gemini' ? 'active' : ''}" data-quota-group="gemini">Gemini</button>
+          <button class="seg-btn ${state.quotaGroupFilter === '3p' ? 'active' : ''}" data-quota-group="3p">Claude &amp; GPT</button>
+        </div>
+      </div>
+      ${cyclesTable}
+    </div>
+  </div>`;
+}
+
 function renderTable(data: DashboardPayload): string {
+  if (state.tab === 'quota') {
+    return renderQuotaTab(data);
+  }
   const q = state.search.trim().toLowerCase();
 
   if (state.tab === 'conversations') {
@@ -814,6 +1277,8 @@ function render(): void {
 
     ${renderMetricStrip(t, {rootConvs: data.summary.root_conversations, subagents: data.summary.subagents})}
 
+    ${renderQuotaStrip(data.quota)}
+
     ${renderChart(data.days)}
 
     <section class="table-section">
@@ -823,6 +1288,7 @@ function render(): void {
           <button class="tab-btn ${state.tab === 'projects' ? 'active' : ''}" data-tab="projects">Projects<span class="tab-count">${data.projects.length}</span></button>
           <button class="tab-btn ${state.tab === 'models' ? 'active' : ''}" data-tab="models">Models<span class="tab-count">${data.models.length}</span></button>
           <button class="tab-btn ${state.tab === 'days' ? 'active' : ''}" data-tab="days">Days<span class="tab-count">${data.days.length}</span></button>
+          <button class="tab-btn ${state.tab === 'quota' ? 'active' : ''}" data-tab="quota">Quota${data.quota?.poll_status.last_error || data.quota?.refresh_warning ? '<span class="tab-warn-dot" title="Quota poll warning">⚠</span>' : `<span class="tab-count">${data.quota?.cycles.length ?? 0}</span>`}</button>
         </div>
         <div class="table-tools">
           ${
@@ -836,7 +1302,7 @@ function render(): void {
               : ''
           }
           ${
-            state.tab !== 'days'
+            state.tab !== 'days' && state.tab !== 'quota'
               ? `<input class="search-input" id="inp-search" type="search" placeholder="Filter…" value="${esc(state.search)}" />`
               : ''
           }
@@ -911,6 +1377,45 @@ function bindDashboardEvents(data: DashboardPayload): void {
   document.getElementById('btn-refresh-pricing')?.addEventListener('click', () => {
     void fetchDashboard(false, true);
   });
+
+  document.getElementById('btn-refresh-quota')?.addEventListener('click', () => {
+    void fetchQuotaRefresh();
+  });
+
+  document.getElementById('btn-retry-quota')?.addEventListener('click', () => {
+    void fetchQuotaRefresh();
+  });
+
+  for (const el of document.querySelectorAll<HTMLElement>('[data-open-quota]')) {
+    el.addEventListener('click', () => {
+      state.tab = 'quota';
+      render();
+    });
+  }
+
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-quota-group]')) {
+    btn.addEventListener('click', () => {
+      const grp = btn.dataset.quotaGroup;
+      state.quotaGroupFilter = grp === 'gemini' || grp === '3p' ? grp : 'all';
+      render();
+    });
+  }
+
+  for (const row of document.querySelectorAll<HTMLElement>('[data-cycle-bucket]')) {
+    row.addEventListener('click', () => {
+      const bid = row.dataset.cycleBucket;
+      const rt = row.dataset.cycleReset;
+      if (bid && rt) void fetchCycleBurndown(bid, rt);
+    });
+  }
+
+  const bdReadout = document.getElementById('bd-readout');
+  for (const dot of document.querySelectorAll<SVGCircleElement>('.bd-dot')) {
+    dot.addEventListener('mouseenter', () => {
+      if (!bdReadout) return;
+      bdReadout.textContent = `${dot.dataset.bdTs ?? ''} · ${dot.dataset.bdRem ?? ''}% left · ${dot.dataset.bdUsed ?? ''}% used`;
+    });
+  }
 
   document.getElementById('btn-exact')?.addEventListener('click', () => {
     state.exact = !state.exact;
@@ -1025,6 +1530,8 @@ app.ontoolresult = (result) => {
       state.model = dash.filters.model;
       state.rollup = dash.filters.rollup;
       state.sortBy = dash.filters.sort_by;
+      cacheQuotaBurndown(dash.quota);
+      maybeAutoRefreshQuota(dash.quota);
     }
   }
   render();
