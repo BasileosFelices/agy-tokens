@@ -1,11 +1,14 @@
-"""Lightweight stdlib-only runtime configuration for CLI and hooks."""
+"""Lightweight runtime configuration for CLI and hooks."""
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_DB_REL = Path(".local/share/agy-tokens/usage.db")
-DEFAULT_PRICING_REL = Path(".local/share/agy-tokens/pricing.json")
+from platformdirs import user_data_path
+
+APP_NAME = "agy-tokens"
+DEFAULT_DB_FILENAME = "usage.db"
+DEFAULT_PRICING_FILENAME = "pricing.json"
 DEFAULT_PROJECTS_REL = Path(".gemini/config/projects")
 DEFAULT_HOOKS_REL = Path(".gemini/config/hooks.json")
 
@@ -83,9 +86,14 @@ class AppConfig:
     disable_quota_hook: bool = False
 
 
+def default_data_dir() -> Path:
+    """Return the OS-standard persistent user data directory for agy-tokens."""
+    return user_data_path(APP_NAME, appauthor=False)
+
+
 def resolve_pricing_path(config: AppConfig) -> Path:
-    """Return the configured pricing JSON path, defaulting to `~/.local/share/agy-tokens/pricing.json`."""
-    return config.pricing_path if config.pricing_path is not None else Path.home() / DEFAULT_PRICING_REL
+    """Return the configured pricing JSON path, defaulting to `<default_data_dir()>/pricing.json`."""
+    return config.pricing_path if config.pricing_path is not None else default_data_dir() / DEFAULT_PRICING_FILENAME
 
 
 def load_config(
@@ -96,11 +104,16 @@ def load_config(
 ) -> AppConfig:
     """Resolve configuration from explicit overrides, environment variables, and defaults."""
     home = Path.home()
-    db_path = db_override.expanduser() if db_override is not None else _env_path("AGY_TOKENS_DB", home / DEFAULT_DB_REL)
+    data_dir = default_data_dir()
+    db_path = (
+        db_override.expanduser()
+        if db_override is not None
+        else _env_path("AGY_TOKENS_DB", data_dir / DEFAULT_DB_FILENAME)
+    )
     pricing_path = (
         pricing_override.expanduser()
         if pricing_override is not None
-        else _env_path("AGY_TOKENS_PRICING", home / DEFAULT_PRICING_REL)
+        else _env_path("AGY_TOKENS_PRICING", data_dir / DEFAULT_PRICING_FILENAME)
     )
     projects_dir = _env_path("AGY_PROJECTS_DIR", home / DEFAULT_PROJECTS_REL)
     hooks_file = _env_path("AGY_HOOKS_FILE", home / DEFAULT_HOOKS_REL)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,7 @@ from urllib.parse import unquote, urlparse
 
 NO_PROJECT_ID = "outside-of-project"
 NO_PROJECT_NAME = "(no project)"
+_WIN_ENCODED_DRIVE_RE = re.compile(r"^(file:///[A-Za-z])%3[Aa](?=/|$)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,12 +22,20 @@ class ProjectInfo:
     workspace_paths: tuple[str, ...]
 
 
+def _path_key(path_str: str) -> str:
+    return os.path.normcase(path_str)
+
+
 def normalize_fs_path(raw_path: str) -> str:
     """Normalize a local path or `file://` URI into a clean absolute path string."""
     value = raw_path.strip()
     if value.startswith("file://"):
-        parsed = urlparse(value)
-        value = unquote(parsed.path)
+        normalized_uri = _WIN_ENCODED_DRIVE_RE.sub(r"\1:", value)
+        try:
+            value = str(Path.from_uri(normalized_uri))
+        except ValueError:
+            parsed = urlparse(value)
+            value = unquote(parsed.path)
     expanded = str(Path(value).expanduser())
     return os.path.normpath(expanded)
 
@@ -91,18 +101,20 @@ def load_projects(projects_dir: Path) -> dict[str, ProjectInfo]:
 
 
 def _is_same_or_child(candidate: str, root: str) -> bool:
-    if candidate == root:
+    cand_key = _path_key(candidate)
+    root_key = _path_key(root)
+    if cand_key == root_key:
         return True
-    prefix = root.rstrip(os.sep) + os.sep
-    return candidate.startswith(prefix)
+    prefix = root_key.rstrip(os.sep) + os.sep
+    return cand_key.startswith(prefix)
 
 
 def _match_workspace_project(normalized: tuple[str, ...], projects: dict[str, ProjectInfo]) -> ProjectInfo | None:
-    ws_set = set(normalized)
+    ws_set = {_path_key(ws) for ws in normalized}
 
     # 1. Exact workspace set match (distinguishes single-folder vs multi-folder projects sharing a repo).
     for proj in projects.values():
-        if proj.workspace_paths and set(proj.workspace_paths) == ws_set:
+        if proj.workspace_paths and {_path_key(p) for p in proj.workspace_paths} == ws_set:
             return proj
 
     # 2. All workspaces fall inside a project's configured roots (prefer tightest match).
@@ -122,12 +134,12 @@ def _match_workspace_project(normalized: tuple[str, ...], projects: dict[str, Pr
         return best_match[2]
 
     # 3. Unambiguous basename match (e.g. git worktree directory named after repo).
-    basenames = {Path(ws).name for ws in normalized if Path(ws).name}
+    basenames = {_path_key(Path(ws).name) for ws in normalized if Path(ws).name}
     if basenames:
         basename_matches = [
             proj
             for proj in projects.values()
-            if proj.workspace_paths and basenames == {Path(root).name for root in proj.workspace_paths}
+            if proj.workspace_paths and basenames == {_path_key(Path(root).name) for root in proj.workspace_paths}
         ]
         if len(basename_matches) == 1:
             return basename_matches[0]

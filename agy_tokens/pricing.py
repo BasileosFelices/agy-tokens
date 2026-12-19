@@ -1,7 +1,9 @@
-"""Stdlib-only API pricing catalog, cost estimation, and on-demand rate fetcher."""
+"""API pricing catalog, cost estimation, and on-demand rate fetcher."""
 
 import json
+import os
 import re
+import ssl
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -9,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import truststore
+
+from agy_tokens import __version__
 from agy_tokens.exceptions import PricingError
 from agy_tokens.time_utils import utc_now_iso
 
@@ -463,12 +468,21 @@ def parse_litellm_models(payload: object) -> dict[str, ModelRate]:
     return parsed
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Use explicit CA env vars when set, otherwise delegate to the OS trust store via truststore."""
+    ca_file = os.environ.get("SSL_CERT_FILE", "").strip() or os.environ.get("REQUESTS_CA_BUNDLE", "").strip() or None
+    ca_dir = os.environ.get("SSL_CERT_DIR", "").strip() or None
+    if ca_file or ca_dir:
+        return ssl.create_default_context(cafile=ca_file, capath=ca_dir)
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 def _fetch_json(url: str, *, timeout_seconds: float) -> object:
     if not url.startswith("https://"):
         raise PricingError(f"Refusing to fetch pricing from non-HTTPS URL: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "agy-tokens/0.1"})  # noqa: S310
+    req = urllib.request.Request(url, headers={"User-Agent": f"agy-tokens/{__version__}"})  # noqa: S310
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=_build_ssl_context()) as resp:  # noqa: S310
             raw = resp.read().decode("utf-8")
     except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
         raise PricingError(f"Failed to fetch pricing from {url}: {exc}") from exc

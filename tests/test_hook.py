@@ -9,6 +9,7 @@ import pytest
 from agy_tokens import hook
 from agy_tokens.config import load_config
 from agy_tokens.db import open_db
+from agy_tokens.hook import _is_inside_brain_dir, _read_stdin_text
 from agy_tokens.quota import QuotaRefreshResult, maybe_spawn_quota_refresh
 
 
@@ -16,12 +17,14 @@ def test_hook_main_syncs_and_returns_allow(tmp_path: Path, monkeypatch: pytest.M
     db_path = tmp_path / "usage.db"
     proj_dir = tmp_path / "projects"
     proj_dir.mkdir()
+    demo_dir = tmp_path / "code" / "demo"
+    demo_dir.mkdir(parents=True)
     (proj_dir / "p1.json").write_text(
         json.dumps(
             {
                 "id": "p1",
                 "name": "demo-proj",
-                "projectResources": {"resources": [{"folderUri": "file:///code/demo"}]},
+                "projectResources": {"resources": [{"folderUri": demo_dir.as_uri()}]},
             },
         ),
         encoding="utf-8",
@@ -50,7 +53,7 @@ def test_hook_main_syncs_and_returns_allow(tmp_path: Path, monkeypatch: pytest.M
         "hookEventName": "Stop",
         "conversationId": conv_id,
         "rootConversationId": conv_id,
-        "workspacePaths": ["/code/demo"],
+        "workspacePaths": [str(demo_dir)],
         "transcriptPath": str(tpath),
         "lastUserInput": "Test hook sync",
         "fullyIdle": True,
@@ -118,9 +121,30 @@ def test_maybe_spawn_quota_refresh_respects_disable_and_cooldown(
     assert maybe_spawn_quota_refresh(load_config()) is True
     assert len(spawned) == 1
     assert "--refresh-quota" in spawned[0]
-    # Second call immediately hits cooldown.
+    assert not (tmp_path / ".quota-refresh.stamp").exists()
+    assert not (tmp_path / ".quota-refresh.lock").exists()
+    # Second call immediately hits SQLite cooldown.
     assert maybe_spawn_quota_refresh(load_config()) is False
     assert len(spawned) == 1
+
+
+def test_is_inside_brain_dir_handles_posix_windows_and_all_surfaces() -> None:
+    assert _is_inside_brain_dir("/Users/dev/.gemini/antigravity/brain/123") is True
+    assert _is_inside_brain_dir("/home/dev/.gemini/antigravity-cli/brain/123") is True
+    assert _is_inside_brain_dir(r"C:\Users\dev\.gemini\antigravity-ide\brain\123") is True
+    assert _is_inside_brain_dir(r"C:\Users\dev\.GEMINI\ANTIGRAVITY\BRAIN\123") is True
+    assert _is_inside_brain_dir(r"C:\Users\dev\projects\my-app") is False
+
+
+def test_read_stdin_text_prefers_utf8_binary_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeStdin:
+        buffer = io.BytesIO('{"lastUserInput": "Příliš žluťoučký kůň"}'.encode())
+
+        def read(self) -> str:
+            raise AssertionError("should read from binary buffer as UTF-8")
+
+    monkeypatch.setattr("sys.stdin", _FakeStdin())
+    assert "Příliš žluťoučký kůň" in _read_stdin_text()
 
 
 def test_hook_refresh_quota_worker_logs_failure_without_allow_json(

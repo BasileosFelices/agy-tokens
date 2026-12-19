@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +19,9 @@ SCHEMA_VERSION = "2"
 QUOTA_RESET_MATCH_TOLERANCE_SECONDS = 60
 QUOTA_SNAPSHOT_MIN_DELTA = 0.0005
 QUOTA_EXHAUSTED_EPS = 0.001
+DEFAULT_QUOTA_LEASE_SECONDS = 60
+_QUOTA_COOLDOWN_KEY = "quota_refresh_cooldown_until"
+_QUOTA_WORKER_LEASE_KEY = "quota_worker_active_until"
 _QUOTA_MAX_ERROR_LEN = 300
 _WEEKLY_WINDOW = timedelta(days=7)
 _FIVE_HOUR_WINDOW = timedelta(hours=5)
@@ -187,7 +191,7 @@ def open_db(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     """Open SQLite in WAL mode with explicit transaction control (`isolation_level=None`)."""
     try:
         if readonly:
-            uri = f"file:{db_path.as_posix()}?mode=ro"
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 5000;")
@@ -578,6 +582,73 @@ def _set_schema_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
         (key, value),
     )
+
+
+def _get_schema_meta_float(conn: sqlite3.Connection, key: str) -> float | None:
+    row = conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return float(row["value"])
+    except (TypeError, ValueError):
+        return None
+
+
+def claim_quota_refresh_spawn(
+    conn: sqlite3.Connection,
+    *,
+    cooldown_seconds: int,
+    now_ts: float | None = None,
+) -> bool:
+    """Atomically reserve a cooldown window to spawn a background quota refresh worker.
+
+    Must be called inside `write_transaction(conn)`. Returns `True` if the caller may spawn.
+    """
+    now = time.time() if now_ts is None else now_ts
+    if cooldown_seconds > 0:
+        cooldown_until = _get_schema_meta_float(conn, _QUOTA_COOLDOWN_KEY)
+        if cooldown_until is not None and now < cooldown_until:
+            return False
+    active_until = _get_schema_meta_float(conn, _QUOTA_WORKER_LEASE_KEY)
+    if active_until is not None and now < active_until:
+        return False
+    _set_schema_meta(conn, _QUOTA_COOLDOWN_KEY, f"{now + max(cooldown_seconds, 0):.6f}")
+    return True
+
+
+def clear_quota_refresh_cooldown(conn: sqlite3.Connection) -> None:
+    """Clear a reserved cooldown timestamp (for example, if spawning the worker fails)."""
+    conn.execute("DELETE FROM schema_meta WHERE key = ?", (_QUOTA_COOLDOWN_KEY,))
+
+
+def acquire_quota_worker_lease(
+    conn: sqlite3.Connection,
+    *,
+    now_ts: float | None = None,
+    lease_seconds: int = DEFAULT_QUOTA_LEASE_SECONDS,
+) -> bool:
+    """Atomically acquire a TTL-backed background quota worker lease.
+
+    Must be called inside `write_transaction(conn)`. Expired leases self-heal after crashes.
+    """
+    now = time.time() if now_ts is None else now_ts
+    active_until = _get_schema_meta_float(conn, _QUOTA_WORKER_LEASE_KEY)
+    if active_until is not None and now < active_until:
+        return False
+    _set_schema_meta(conn, _QUOTA_WORKER_LEASE_KEY, f"{now + max(lease_seconds, 1):.6f}")
+    return True
+
+
+def release_quota_worker_lease(
+    conn: sqlite3.Connection,
+    *,
+    cooldown_seconds: int,
+    now_ts: float | None = None,
+) -> None:
+    """Release the worker lease and refresh the spawn cooldown timestamp."""
+    now = time.time() if now_ts is None else now_ts
+    conn.execute("DELETE FROM schema_meta WHERE key = ?", (_QUOTA_WORKER_LEASE_KEY,))
+    _set_schema_meta(conn, _QUOTA_COOLDOWN_KEY, f"{now + max(cooldown_seconds, 0):.6f}")
 
 
 def load_quota_poll_status(conn: sqlite3.Connection) -> QuotaPollStatus:

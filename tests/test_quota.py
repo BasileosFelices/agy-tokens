@@ -1,5 +1,6 @@
 """Unit and integration tests for quota parsing, persistence, attribution, and unused estimates."""
 
+import json
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,10 +11,14 @@ from agy_tokens.config import load_config
 from agy_tokens.db import (
     ConversationUpsert,
     QuotaBucketSample,
+    acquire_quota_worker_lease,
+    claim_quota_refresh_spawn,
+    clear_quota_refresh_cooldown,
     load_quota_poll_status,
     open_db,
     record_quota_poll_failure,
     record_quota_poll_success,
+    release_quota_worker_lease,
     upsert_conversation,
     upsert_invocations,
     write_transaction,
@@ -22,8 +27,10 @@ from agy_tokens.exceptions import QuotaError
 from agy_tokens.pricing import PricingCatalog
 from agy_tokens.queries import query_quota_burndown, query_quota_cycles, query_quota_overview
 from agy_tokens.quota import (
+    _detached_spawn_flags,
     classify_model_quota_group,
     fetch_live_quota,
+    maybe_spawn_quota_refresh,
     parse_agy_usage_payload,
     refresh_quota,
 )
@@ -297,3 +304,71 @@ def test_cycle_attribution_unused_estimates_and_burndown_anchors(tmp_path: Path)
         assert overview.active_burndown_key == ("gemini-weekly", "2026-12-20T12:00:00Z")
     finally:
         conn.close()
+
+
+def test_sqlite_quota_cooldown_and_worker_lease(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300, now_ts=1000.0) is True
+            # Still inside cooldown.
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300, now_ts=1100.0) is False
+            # Clearing cooldown (e.g., Popen OSError) allows immediate retry.
+            clear_quota_refresh_cooldown(conn)
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300, now_ts=1100.0) is True
+            # Worker lease blocks concurrent worker and spawn even if cooldown is 0.
+            assert acquire_quota_worker_lease(conn, now_ts=1100.0, lease_seconds=60) is True
+            assert acquire_quota_worker_lease(conn, now_ts=1120.0, lease_seconds=60) is False
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=0, now_ts=1120.0) is False
+            # Expired lease self-heals after crash.
+            assert acquire_quota_worker_lease(conn, now_ts=1161.0, lease_seconds=60) is True
+            # Releasing clears lease and refreshes cooldown.
+            release_quota_worker_lease(conn, cooldown_seconds=300, now_ts=1200.0)
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300, now_ts=1499.0) is False
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300, now_ts=1501.0) is True
+    finally:
+        conn.close()
+
+
+def test_maybe_spawn_clears_cooldown_on_popen_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config(db_override=tmp_path / "usage.db")
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("exec failed")
+
+    monkeypatch.setattr("agy_tokens.quota.subprocess.Popen", _boom)
+    with pytest.raises(OSError, match="exec failed"):
+        maybe_spawn_quota_refresh(cfg)
+
+    conn = open_db(cfg.db_path)
+    try:
+        with write_transaction(conn):
+            assert claim_quota_refresh_spawn(conn, cooldown_seconds=300) is True
+    finally:
+        conn.close()
+
+
+def test_fetch_live_quota_uses_utf8_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_run(_cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(_SAMPLE_PAYLOAD), stderr="")
+
+    monkeypatch.setattr("agy_tokens.quota.resolve_agy_binary", lambda _explicit=None: "/usr/bin/agy")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    samples = fetch_live_quota()
+    assert len(samples) == 4
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
+
+
+def test_detached_spawn_flags_posix_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("agy_tokens.quota.sys.platform", "darwin")
+    assert _detached_spawn_flags() == (0, True)
+
+    monkeypatch.setattr("agy_tokens.quota.sys.platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    assert _detached_spawn_flags() == (0x200 | 0x08000000, False)

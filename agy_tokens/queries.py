@@ -918,6 +918,9 @@ def query_conversation_detail(
     )
 
 
+_HOOK_COMMAND_MARKERS = ("agy-tokens", "run-hook.sh", "run-hook.cmd")
+
+
 def _has_agy_stop_hook(hooks_file: Path) -> bool:
     if not hooks_file.is_file():
         return False
@@ -936,7 +939,7 @@ def _has_agy_stop_hook(hooks_file: Path) -> bool:
         for handler in stop_handlers:
             if isinstance(handler, dict):
                 cmd = handler.get("command")
-                if isinstance(cmd, str) and ("agy-tokens" in cmd or "run-hook.sh" in cmd):
+                if isinstance(cmd, str) and any(marker in cmd for marker in _HOOK_COMMAND_MARKERS):
                     return True
     return False
 

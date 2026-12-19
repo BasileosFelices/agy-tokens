@@ -222,7 +222,7 @@ def write_json(payload: object) -> None:
 
 def write_csv(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> None:
     """Emit RFC 4180 CSV to stdout."""
-    writer = csv.writer(sys.stdout)
+    writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(headers)
     for row in rows:
         writer.writerow(row)

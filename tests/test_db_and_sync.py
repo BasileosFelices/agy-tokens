@@ -4,6 +4,8 @@ import json
 from datetime import UTC
 from pathlib import Path
 
+import pytest
+
 from agy_tokens.config import AppConfig
 from agy_tokens.db import ConversationUpsert, open_db, upsert_conversation, write_transaction
 from agy_tokens.queries import (
@@ -110,12 +112,14 @@ def test_sync_is_idempotent_and_preserves_rewinds(tmp_path: Path) -> None:
 def test_subagent_rollup_and_project_inheritance(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path)
     cfg.projects_dir.mkdir(parents=True)
+    app_dir = tmp_path / "work" / "my-app"
+    app_dir.mkdir(parents=True)
     (cfg.projects_dir / "proj-1.json").write_text(
         json.dumps(
             {
                 "id": "proj-1",
                 "name": "my-app",
-                "projectResources": {"resources": [{"gitFolder": {"folderUri": "file:///work/my-app"}}]},
+                "projectResources": {"resources": [{"gitFolder": {"folderUri": app_dir.as_uri()}}]},
             },
         ),
         encoding="utf-8",
@@ -175,7 +179,7 @@ def test_subagent_rollup_and_project_inheritance(tmp_path: Path) -> None:
         transcript_path=root_path,
         conversation_id=root_id,
         root_conversation_id=root_id,
-        workspace_paths=["/work/my-app"],
+        workspace_paths=[str(app_dir)],
         use_api=False,
     )
 
@@ -233,3 +237,20 @@ def test_title_priority_never_downgrades_api_title(tmp_path: Path) -> None:
         assert row["title_source"] == "api_title"
     finally:
         conn.close()
+
+
+def test_open_db_readonly_handles_spaces_hash_and_relative_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    special_dir = tmp_path / "dir with space #1"
+    db_path = special_dir / "usage.db"
+    writer = open_db(db_path)
+    writer.close()
+
+    monkeypatch.chdir(special_dir)
+    reader = open_db(Path("usage.db"), readonly=True)
+    try:
+        assert reader.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 0
+    finally:
+        reader.close()

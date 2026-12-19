@@ -1,10 +1,12 @@
 """Tests for API pricing resolution, cost math, parsers, cache overrides, and query aggregation."""
 
 import json
+import ssl
 from datetime import UTC
 from pathlib import Path
 
 import pytest
+import truststore
 
 from agy_tokens import pricing as pricing_mod
 from agy_tokens.db import ConversationUpsert, open_db, upsert_conversation, upsert_invocations, write_transaction
@@ -12,6 +14,8 @@ from agy_tokens.exceptions import PricingError
 from agy_tokens.pricing import (
     ModelRate,
     PricingCatalog,
+    _build_ssl_context,
+    _fetch_json,
     load_pricing_catalog,
     normalize_model_key,
     parse_litellm_models,
@@ -338,3 +342,55 @@ def test_multimodel_query_cost_aggregation_is_exact(tmp_path: Path) -> None:
         assert detail.subagents[0].cost.total_usd == pytest.approx(1.575)
     finally:
         conn.close()
+
+
+def test_build_ssl_context_and_fetch_json_truststore(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(var, raising=False)
+
+    ctx = _build_ssl_context()
+    assert isinstance(ctx, truststore.SSLContext)
+
+    seen_calls: list[tuple[str | None, str | None]] = []
+    sentinel_ctx = object()
+
+    def _fake_default_ctx(*, cafile: str | None = None, capath: str | None = None) -> object:
+        seen_calls.append((cafile, capath))
+        return sentinel_ctx
+
+    monkeypatch.setattr(ssl, "create_default_context", _fake_default_ctx)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/corp/ca.pem")
+    assert _build_ssl_context() is sentinel_ctx
+    assert seen_calls[-1] == ("/corp/ca.pem", None)
+
+    monkeypatch.setenv("SSL_CERT_FILE", "/corp/ssl.pem")
+    monkeypatch.setenv("SSL_CERT_DIR", "/corp/certs")
+    assert _build_ssl_context() is sentinel_ctx
+    assert seen_calls[-1] == ("/corp/ssl.pem", "/corp/certs")
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+
+    captured: dict[str, object] = {}
+
+    class _FakeResponse:
+        def __enter__(self) -> "_FakeResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"ok": true}'
+
+    def _fake_urlopen(req: object, *, timeout: float, context: object) -> _FakeResponse:
+        captured["req"] = req
+        captured["timeout"] = timeout
+        captured["context"] = context
+        return _FakeResponse()
+
+    monkeypatch.setattr("agy_tokens.pricing.urllib.request.urlopen", _fake_urlopen)
+    assert _fetch_json("https://example.com/models.json", timeout_seconds=5.0) == {"ok": True}
+    assert isinstance(captured["context"], truststore.SSLContext)
+    assert captured["timeout"] == 5.0

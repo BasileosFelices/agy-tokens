@@ -1,13 +1,11 @@
 """Stdlib-only quota collector using the official zero-token `agy usage --json` command."""
 
 import contextlib
-import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -15,9 +13,13 @@ from typing import Literal
 from agy_tokens.config import AppConfig
 from agy_tokens.db import (
     QuotaBucketSample,
+    acquire_quota_worker_lease,
+    claim_quota_refresh_spawn,
+    clear_quota_refresh_cooldown,
     open_db,
     record_quota_poll_failure,
     record_quota_poll_success,
+    release_quota_worker_lease,
     write_transaction,
 )
 from agy_tokens.exceptions import QuotaError, StorageError
@@ -25,12 +27,11 @@ from agy_tokens.time_utils import format_utc_iso, parse_utc_timestamp, utc_now_i
 
 QuotaGroupKey = Literal["gemini", "3p"]
 
-_FALLBACK_AGY_PATHS: tuple[Path, ...] = (
+_POSIX_FALLBACK_AGY_PATHS: tuple[Path, ...] = (
     Path("/opt/homebrew/bin/agy"),
+    Path("/home/linuxbrew/.linuxbrew/bin/agy"),
     Path("/usr/local/bin/agy"),
 )
-_STAMP_FILENAME = ".quota-refresh.stamp"
-_LOCK_FILENAME = ".quota-refresh.lock"
 _TP_MODEL_PREFIXES = ("claude", "gpt", "o1", "o3", "o4", "chatgpt")
 _ERROR_DETAIL_MAX_LEN = 240
 
@@ -79,6 +80,13 @@ def bucket_quota_group(bucket_id: str, group_name: str = "") -> QuotaGroupKey | 
     return None
 
 
+def _fallback_agy_paths() -> tuple[Path, ...]:
+    local_bin = Path.home() / ".local" / "bin"
+    if sys.platform == "win32":
+        return (local_bin / "agy.exe",)
+    return (*_POSIX_FALLBACK_AGY_PATHS, local_bin / "agy")
+
+
 def resolve_agy_binary(explicit: str | None = None) -> str | None:
     """Locate the `agy` CLI executable using explicit override, `PATH`, or standard install paths."""
     if explicit is not None and explicit.strip():
@@ -92,7 +100,7 @@ def resolve_agy_binary(explicit: str | None = None) -> str | None:
     if found:
         return found
 
-    for path in (*_FALLBACK_AGY_PATHS, Path.home() / ".local" / "bin" / "agy"):
+    for path in _fallback_agy_paths():
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
     return None
@@ -199,6 +207,8 @@ def fetch_live_quota(*, agy_bin: str | None = None, timeout_seconds: float = 10.
             [binary, "usage", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
         )
@@ -267,19 +277,21 @@ def refresh_quota(config: AppConfig, *, timeout_seconds: float = 10.0) -> QuotaR
     )
 
 
-def _stamp_path(config: AppConfig) -> Path:
-    return config.db_path.parent / _STAMP_FILENAME
+def _detached_spawn_flags() -> tuple[int, bool]:
+    """Return `(creationflags, start_new_session)` for detached background workers."""
+    if sys.platform == "win32":
+        return (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW, False)
+    return (0, True)
 
 
-def _lock_path(config: AppConfig) -> Path:
-    return config.db_path.parent / _LOCK_FILENAME
-
-
-def _touch_stamp(stamp: Path) -> None:
-    stamp.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    stamp.touch(exist_ok=True)
-    os.utime(stamp, (now, now))
+def _clear_cooldown_safely(config: AppConfig) -> None:
+    with contextlib.suppress(StorageError):
+        conn = open_db(config.db_path)
+        try:
+            with write_transaction(conn):
+                clear_quota_refresh_cooldown(conn)
+        finally:
+            conn.close()
 
 
 def maybe_spawn_quota_refresh(config: AppConfig) -> bool:
@@ -290,54 +302,63 @@ def maybe_spawn_quota_refresh(config: AppConfig) -> bool:
     if config.disable_quota_hook:
         return False
 
-    stamp = _stamp_path(config)
-    if config.quota_cooldown_seconds > 0 and stamp.is_file():
-        try:
-            age = time.time() - stamp.stat().st_mtime
-        except OSError:
-            age = float("inf")
-        if age < config.quota_cooldown_seconds:
-            return False
-
+    conn = open_db(config.db_path)
     try:
-        _touch_stamp(stamp)
-    except OSError:
+        with write_transaction(conn):
+            claimed = claim_quota_refresh_spawn(conn, cooldown_seconds=config.quota_cooldown_seconds)
+    finally:
+        conn.close()
+
+    if not claimed:
         return False
 
-    subprocess.Popen(
-        [sys.executable, "-m", "agy_tokens.hook", "--refresh-quota"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
+    creationflags, start_new_session = _detached_spawn_flags()
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "agy_tokens.hook", "--refresh-quota"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+            start_new_session=start_new_session,
+        )
+    except OSError:
+        _clear_cooldown_safely(config)
+        raise
     return True
 
 
 def run_background_quota_refresh(config: AppConfig) -> QuotaRefreshResult | None:
-    """Run quota refresh under a non-blocking exclusive file lock (used by detached hook worker)."""
-    lock_file = _lock_path(config)
+    """Run quota refresh under an atomic TTL-backed SQLite lease (used by detached hook worker)."""
     try:
-        lock_file.parent.mkdir(parents=True, exist_ok=True)
-        handle = lock_file.open("a+", encoding="utf-8")
-    except OSError as exc:
-        msg = f"Failed to open quota lock file {lock_file}: {exc}"
-        _record_failure_safely(config, error_message=msg, attempted_at=utc_now_iso())
-        sys.stderr.write(f"agy-tokens-hook quota warning: {msg}\n")
+        conn = open_db(config.db_path)
+    except StorageError as exc:
+        sys.stderr.write(f"agy-tokens-hook quota warning: {exc.detail}\n")
         return None
 
-    with handle:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return None
-        try:
-            result = refresh_quota(config)
-            with contextlib.suppress(OSError):
-                _touch_stamp(_stamp_path(config))
-            if not result.ok and result.warning:
-                sys.stderr.write(f"agy-tokens-hook quota warning: {result.warning}\n")
-            return result
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    try:
+        with write_transaction(conn):
+            acquired = acquire_quota_worker_lease(conn)
+    except StorageError as exc:
+        sys.stderr.write(f"agy-tokens-hook quota warning: {exc.detail}\n")
+        return None
+    finally:
+        conn.close()
+
+    if not acquired:
+        return None
+
+    try:
+        result = refresh_quota(config)
+        if not result.ok and result.warning:
+            sys.stderr.write(f"agy-tokens-hook quota warning: {result.warning}\n")
+        return result
+    finally:
+        with contextlib.suppress(StorageError):
+            rel_conn = open_db(config.db_path)
+            try:
+                with write_transaction(rel_conn):
+                    release_quota_worker_lease(rel_conn, cooldown_seconds=config.quota_cooldown_seconds)
+            finally:
+                rel_conn.close()

@@ -1,4 +1,4 @@
-"""Fast, stdlib-only Antigravity `Stop` / `PostInvocation` hook entrypoint.
+"""Fast, lightweight Antigravity `Stop` / `PostInvocation` hook entrypoint.
 
 Deliberately avoids importing Typer/Rich so hook latency stays ~30-50 ms.
 Always emits `{"decision": "allow"}` on stdout and exits 0 (fail-open).
@@ -6,19 +6,34 @@ Always emits `{"decision": "allow"}` on stdout and exits 0 (fail-open).
 
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from agy_tokens.config import load_config
 from agy_tokens.quota import maybe_spawn_quota_refresh, run_background_quota_refresh
 from agy_tokens.sync import sync_single_transcript
 
-_BRAIN_MARKER = "/.gemini/antigravity/brain/"
+_BRAIN_SURFACE_NAMES = frozenset({"antigravity", "antigravity-cli", "antigravity-ide"})
 
 
 def _str_or_none(value: object) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
+
+
+def _is_inside_brain_dir(raw_cwd: str) -> bool:
+    parts = [part.lower() for part in PurePosixPath(raw_cwd.replace("\\", "/")).parts]
+    return any(
+        parts[i] == ".gemini" and parts[i + 1] in _BRAIN_SURFACE_NAMES and parts[i + 2] == "brain"
+        for i in range(max(len(parts) - 2, 0))
+    )
+
+
+def _read_stdin_text() -> str:
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8", errors="replace")
+    return sys.stdin.read()
 
 
 def _extract_workspaces(payload: dict[str, object]) -> list[str]:
@@ -29,7 +44,7 @@ def _extract_workspaces(payload: dict[str, object]) -> list[str]:
             return workspaces
 
     cwd = _str_or_none(payload.get("cwd"))
-    if cwd is not None and _BRAIN_MARKER not in cwd:
+    if cwd is not None and not _is_inside_brain_dir(cwd):
         return [cwd]
     return []
 
@@ -72,7 +87,7 @@ def main() -> None:
         return
 
     try:
-        raw = sys.stdin.read()
+        raw = _read_stdin_text()
         handle_hook_payload(raw)
     except Exception as exc:  # noqa: BLE001 — Hook must fail open and never block the agent loop.
         sys.stderr.write(f"agy-tokens-hook warning: {exc}\n")
