@@ -4,6 +4,8 @@
   "displayName": "Token Tracker",
   "version": "0.1.0",
   "description": "Track long-term Antigravity input, cached, and output token usage in SQLite with a zero-token in-app dashboard and terminal CLI.",
+  "homepage": "https://github.com/BasileosFelices/agy-tokens",
+  "repository": "https://github.com/BasileosFelices/agy-tokens",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Token Tracker dashboard from Plugins in the sidebar",

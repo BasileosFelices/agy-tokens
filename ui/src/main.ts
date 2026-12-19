@@ -262,8 +262,10 @@ const state: {
   activeDayIdx: null,
 };
 
+declare const __APP_VERSION__: string;
+
 const rootEl = document.getElementById('root') as HTMLDivElement;
-const app = new App({name: 'agy-tokens', version: '0.1.0'}, {});
+const app = new App({name: 'agy-tokens', version: __APP_VERSION__}, {});
 
 function esc(value: string): string {
   return value

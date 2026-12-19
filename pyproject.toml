@@ -13,6 +13,11 @@ dependencies = [
     "tzdata>=2025.2",
 ]
 
+[project.urls]
+Homepage = "https://github.com/BasileosFelices/agy-tokens"
+Repository = "https://github.com/BasileosFelices/agy-tokens"
+Issues = "https://github.com/BasileosFelices/agy-tokens/issues"
+
 [project.scripts]
 agy-tokens = "agy_tokens.cli:main"
 agy-tokens-hook = "agy_tokens.hook:main"

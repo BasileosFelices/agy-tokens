@@ -19,7 +19,7 @@ Prerequisites: [`uv`](https://docs.astral.sh/uv/) (Python 3.13+). Node.js is onl
 ### 1. Clone and install the CLI + hook/MCP entrypoints
 
 ```bash
-git clone <your-repo-url> ~/projects/agy-tokens
+git clone https://github.com/BasileosFelices/agy-tokens.git ~/projects/agy-tokens
 uv tool install --editable ~/projects/agy-tokens
 ```
 
