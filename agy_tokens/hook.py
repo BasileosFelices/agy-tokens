@@ -1,0 +1,73 @@
+"""Fast, stdlib-only Antigravity `Stop` / `PostInvocation` hook entrypoint.
+
+Deliberately avoids importing Typer/Rich so hook latency stays ~30-50 ms.
+Always emits `{"decision": "allow"}` on stdout and exits 0 (fail-open).
+"""
+
+import json
+import sys
+from pathlib import Path
+
+from agy_tokens.config import load_config
+from agy_tokens.sync import sync_single_transcript
+
+_BRAIN_MARKER = "/.gemini/antigravity/brain/"
+
+
+def _str_or_none(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _extract_workspaces(payload: dict[str, object]) -> list[str]:
+    raw_ws = payload.get("workspacePaths")
+    if isinstance(raw_ws, list):
+        workspaces = [item.strip() for item in raw_ws if isinstance(item, str) and item.strip()]
+        if workspaces:
+            return workspaces
+
+    cwd = _str_or_none(payload.get("cwd"))
+    if cwd is not None and _BRAIN_MARKER not in cwd:
+        return [cwd]
+    return []
+
+
+def handle_hook_payload(raw_stdin: str) -> None:
+    """Parse hook JSON payload and sync the referenced transcript into SQLite."""
+    if not raw_stdin.strip():
+        return
+    payload = json.loads(raw_stdin)
+    if not isinstance(payload, dict):
+        return
+
+    transcript_raw = _str_or_none(payload.get("transcriptPath"))
+    if transcript_raw is None:
+        return
+
+    config = load_config()
+    sync_single_transcript(
+        config,
+        transcript_path=Path(transcript_raw),
+        conversation_id=_str_or_none(payload.get("conversationId")),
+        root_conversation_id=_str_or_none(payload.get("rootConversationId")),
+        workspace_paths=_extract_workspaces(payload),
+        last_user_input=_str_or_none(payload.get("lastUserInput")),
+        use_api=True,
+    )
+
+
+def main() -> None:
+    """CLI entrypoint for `agy-tokens-hook` (and `agy-tokens hook`)."""
+    try:
+        raw = sys.stdin.read()
+        handle_hook_payload(raw)
+    except Exception as exc:  # noqa: BLE001 — Hook must fail open and never block the agent loop.
+        sys.stderr.write(f"agy-tokens-hook warning: {exc}\n")
+    finally:
+        sys.stdout.write('{"decision": "allow"}\n')
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

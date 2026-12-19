@@ -1,0 +1,93 @@
+"""Tests for the stdlib-only Stop hook entrypoint."""
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+from agy_tokens import hook
+from agy_tokens.db import open_db
+
+
+def test_hook_main_syncs_and_returns_allow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "usage.db"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    (proj_dir / "p1.json").write_text(
+        json.dumps(
+            {
+                "id": "p1",
+                "name": "demo-proj",
+                "projectResources": {"resources": [{"folderUri": "file:///code/demo"}]},
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    conv_id = "cccc0000-0000-0000-0000-000000000001"
+    tpath = tmp_path / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-19T15:00:00Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 900,
+                "cache_read_tokens": 4100,
+                "output_tokens": 250,
+            },
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": conv_id,
+        "rootConversationId": conv_id,
+        "workspacePaths": ["/code/demo"],
+        "transcriptPath": str(tpath),
+        "lastUserInput": "Test hook sync",
+        "fullyIdle": True,
+    }
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("ANTIGRAVITY_PROJECT_ID", "outside-of-project")
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    stdout_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr("sys.stdout", stdout_buf)
+
+    hook.main()
+
+    assert json.loads(stdout_buf.getvalue()) == {"decision": "allow"}
+    conn = open_db(db_path, readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT project_name, title FROM conversations WHERE conversation_id = ?", (conv_id,)
+        ).fetchone()
+        assert row["project_name"] == "demo-proj"
+        assert row["title"] == "Test hook sync"
+        cnt = conn.execute("SELECT COUNT(*) FROM invocations").fetchone()[0]
+        assert cnt == 1
+    finally:
+        conn.close()
+
+
+def test_hook_main_fails_open_on_malformed_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO("{not valid json"))
+    monkeypatch.setattr("sys.stdout", stdout_buf)
+    monkeypatch.setattr("sys.stderr", stderr_buf)
+
+    hook.main()
+
+    assert json.loads(stdout_buf.getvalue()) == {"decision": "allow"}
+    assert "warning" in stderr_buf.getvalue()

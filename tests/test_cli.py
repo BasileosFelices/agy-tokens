@@ -1,0 +1,95 @@
+"""CLI integration tests using Typer's CliRunner."""
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from agy_tokens.cli import app
+
+runner = CliRunner()
+
+
+def _seed_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    db_path = tmp_path / "usage.db"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True)
+
+    conv_id = "dddd1111-1111-1111-1111-111111111111"
+    tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-18T23:30:00Z",
+                        "content": "<USER_REQUEST>Night coding</USER_REQUEST>",
+                    },
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-18T23:30:10Z",
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 1500,
+                        "cache_read_tokens": 8500,
+                        "output_tokens": 400,
+                    },
+                ),
+            ],
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_dir))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_HOOKS_FILE", str(tmp_path / "hooks.json"))
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    return db_path
+
+
+def test_cli_sync_and_reports_respect_timezone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_env(tmp_path, monkeypatch)
+
+    res_sync = runner.invoke(app, ["sync", "--no-api"])
+    assert res_sync.exit_code == 0
+
+    # 2026-12-18T23:30:10Z is 2026-12-19 in Europe/Prague (UTC+1)!
+    res_prague = runner.invoke(app, ["days", "--all", "--tz", "Europe/Prague", "--format", "json"])
+    assert res_prague.exit_code == 0
+    prague_rows = json.loads(res_prague.stdout)
+    assert len(prague_rows) == 1
+    assert prague_rows[0]["date"] == "2026-12-19"
+    assert prague_rows[0]["uncached_input"] == 1500
+    assert prague_rows[0]["cache_read"] == 8500
+    assert prague_rows[0]["cache_hit_pct"] == 85.0
+    assert prague_rows[0]["output"] == 400
+
+    res_utc = runner.invoke(app, ["days", "--all", "--tz", "UTC", "--format", "json"])
+    assert res_utc.exit_code == 0
+    assert json.loads(res_utc.stdout)[0]["date"] == "2026-12-18"
+
+    res_csv = runner.invoke(app, ["models", "--format", "csv"])
+    assert res_csv.exit_code == 0
+    assert "gemini-4-neon-xhigh,1,1500,8500,10000,85.0,400,10400" in res_csv.stdout
+
+    res_show = runner.invoke(app, ["show", "dddd1111", "--format", "json"])
+    assert res_show.exit_code == 0
+    detail = json.loads(res_show.stdout)
+    assert detail["title"] == "Night coding"
+    assert detail["totals"]["total_tokens"] == 10400
+
+    res_info = runner.invoke(app, ["info", "--format", "json"])
+    assert res_info.exit_code == 0
+    info_data = json.loads(res_info.stdout)
+    assert info_data["invocations"] == 1
+    assert info_data["hook_configured"] is False
