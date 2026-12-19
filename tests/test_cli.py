@@ -188,6 +188,17 @@ def test_cli_quota_formats_and_failure_warning(tmp_path: Path, monkeypatch: pyte
     assert res_csv.exit_code == 0
     assert "bucket_id,group_name,window_type" in res_csv.stdout
     assert "gemini-weekly,Gemini Models,weekly" in res_csv.stdout
+    assert "uncached_input,cache_read,output" not in res_csv.stdout
+
+    res_csv_tokens = runner.invoke(app, ["quota", "--no-refresh", "--tokens", "--format", "csv"])
+    assert res_csv_tokens.exit_code == 0
+    assert "calls,uncached_input,cache_read,output,total_tokens" in res_csv_tokens.stdout
+    assert ",1,1500,8500,400,10400," in res_csv_tokens.stdout
+
+    res_tbl_tokens = runner.invoke(app, ["quota", "--no-refresh", "--tokens"], env={"COLUMNS": "160"})
+    assert res_tbl_tokens.exit_code == 0
+    for col in ("Uncached", "Cached", "Output", "Total", "1.5K", "8.5K", "400", "10.4K"):
+        assert col in res_tbl_tokens.stdout
 
     # Simulated failure surfaces warning on stderr and in table without dropping cached cycles.
     def _boom(**_kw: object) -> list[QuotaBucketSample]:

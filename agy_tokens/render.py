@@ -712,6 +712,7 @@ def _build_quota_cycles_table(
     tz: tzinfo,
     exact: bool,
     cost_detail: bool,
+    token_detail: bool,
     window_label: str,
 ) -> Table:
     table = Table(title=f"{window_label} Quota Cycles", box=box.SIMPLE_HEAVY)
@@ -721,7 +722,13 @@ def _build_quota_cycles_table(
     table.add_column("Ended", no_wrap=True)
     table.add_column("Time Left / Status", no_wrap=True)
     table.add_column("Left", justify="right", no_wrap=True)
-    table.add_column("Tokens", justify="right", no_wrap=True)
+    if token_detail:
+        table.add_column("Uncached", justify="right", style="cyan", no_wrap=True)
+        table.add_column("Cached", justify="right", style="green", no_wrap=True)
+        table.add_column("Output", justify="right", style="magenta", no_wrap=True)
+        table.add_column("Total", justify="right", style="bold", no_wrap=True)
+    else:
+        table.add_column("Tokens", justify="right", no_wrap=True)
     table.add_column("Est. Cost", justify="right", no_wrap=True)
     table.add_column("Est. Unused", justify="right", no_wrap=True)
     if cost_detail:
@@ -740,7 +747,21 @@ def _build_quota_cycles_table(
                 fmt_local_ts(row.reset_time, tz),
                 _fmt_cycle_status(row),
                 Text(f"{left_pct:5.1f}%", style=pct_style),
-                fmt_tokens(row.totals.total_tokens, exact=exact),
+            ],
+        )
+        if token_detail:
+            cells.extend(
+                [
+                    fmt_tokens(row.totals.uncached_input, exact=exact),
+                    fmt_tokens(row.totals.cache_read, exact=exact),
+                    fmt_tokens(row.totals.output, exact=exact),
+                    fmt_tokens(row.totals.total_tokens, exact=exact),
+                ],
+            )
+        else:
+            cells.append(fmt_tokens(row.totals.total_tokens, exact=exact))
+        cells.extend(
+            [
                 fmt_cost(row.cost),
                 _fmt_unused_cell(row, exact=exact),
             ],
@@ -763,6 +784,7 @@ def render_quota(
     tz: tzinfo,
     exact: bool = False,
     cost_detail: bool = False,
+    token_detail: bool = False,
     window_label: str = "Weekly",
 ) -> None:
     """Render live quota progress bars, warning banners, and recorded cycle history table."""
@@ -776,6 +798,7 @@ def render_quota(
             tz=tz,
             exact=exact,
             cost_detail=cost_detail,
+            token_detail=token_detail,
             window_label=window_label,
         ),
     )

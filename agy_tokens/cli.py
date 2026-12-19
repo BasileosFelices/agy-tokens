@@ -849,6 +849,14 @@ def quota(
         bool,
         typer.Option("--costs", "-c", help="Show implied 100% weekly capacity estimate."),
     ] = False,
+    tokens: Annotated[
+        bool,
+        typer.Option(
+            "--tokens",
+            "-t",
+            help="Show token usage split into uncached input, cached, output, and total.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show live quota limits and recorded weekly/5h cycle history with unused-quota estimates."""
@@ -961,6 +969,7 @@ def quota(
                     "time_left_seconds",
                     "remaining_pct",
                     "calls",
+                    *(["uncached_input", "cache_read", "output"] if tokens else []),
                     "total_tokens",
                     "est_cost_usd",
                     "est_unused_usd",
@@ -979,6 +988,7 @@ def quota(
                         c.time_left_seconds if c.time_left_seconds is not None else "",
                         round(c.last_remaining_fraction * 100.0, 2),
                         c.totals.calls,
+                        *([c.totals.uncached_input, c.totals.cache_read, c.totals.output] if tokens else []),
                         c.totals.total_tokens,
                         round(c.cost.total_usd, 6) if c.cost.has_priced else "",
                         round(c.est_unused_usd, 6) if c.est_unused_usd is not None else "",
@@ -997,6 +1007,7 @@ def quota(
                 tz=tz_info,
                 exact=exact,
                 cost_detail=costs,
+                token_detail=tokens,
                 window_label=window_label,
             )
 
