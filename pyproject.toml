@@ -5,6 +5,7 @@ description = "Long-term SQLite token usage tracker and Rich CLI reporter for Go
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "mcp>=1.9.0",
     "rich>=13.9.0",
     "typer>=0.16.0",
     "tzdata>=2025.2",
@@ -13,6 +14,7 @@ dependencies = [
 [project.scripts]
 agy-tokens = "agy_tokens.cli:main"
 agy-tokens-hook = "agy_tokens.hook:main"
+agy-tokens-mcp = "agy_tokens.mcp_server:main"
 
 [build-system]
 requires = ["hatchling"]

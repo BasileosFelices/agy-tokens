@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-tokens",
+  "displayName": "Token Tracker",
+  "version": "0.1.0",
+  "description": "Track long-term Antigravity input, cached, and output token usage in SQLite with a zero-token in-app dashboard and terminal CLI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Token Tracker dashboard from Plugins in the sidebar",
+    "Show my Antigravity token usage for the last 7 days",
+    "Break down token usage and cache hit rate by project"
+  ]
+}

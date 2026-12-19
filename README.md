@@ -1,15 +1,79 @@
 # agy-tokens
 
-Long-term SQLite token usage tracker and Rich CLI reporter for Google Antigravity (App & CLI).
+Long-term SQLite token usage tracker for **Google Antigravity** (Desktop App & CLI) — shipped as both a **Rich terminal CLI** and a **zero-token Antigravity MCP App plugin** in one repository.
 
 ## Features
 
 - **Long-term SQLite persistence** (`~/.local/share/agy-tokens/usage.db` in WAL mode) — survives deleting conversations or rewinding turns in Antigravity.
-- **Exact token breakdown** per model call: `uncached input`, `cached (cache_read)`, `total input`, `cache hit %`, `output`, `total`.
-- **Automatic capture via `Stop` hook** (`agy-tokens-hook` — pure stdlib entrypoint with ~30 ms startup, zero Typer/Rich overhead).
-- **Rich CLI reports** by day, model, project, and conversation (with subagent roll-up into root conversations), plus JSON and CSV export.
+- **Exact token breakdown** per model call: `uncached input`, `cached (cache_read)`, `total input`, `cache hit %`, `output`, and `total`.
+- **Zero-token in-app dashboard (MCP App):** Open directly from **Plugins** in the left sidebar (`global` full-page view) or beside your chat from **Overview → Plugins** / side-panel **`+`** (`aux_pane`) without spending any LLM tokens.
+- **Automatic `Stop` hook** (`agy-tokens-hook`, stdlib-only, ~37 ms) records new model calls and links subagents to their root conversation & project at the end of every turn.
+- **Rich CLI reports** by day, model, project, and conversation (with subagent roll-up), plus JSON and CSV export.
 
-## Usage
+---
+
+## Setup on a New Machine
+
+Prerequisites: [`uv`](https://docs.astral.sh/uv/) (Python 3.13+). Node.js is only needed if you edit the frontend under `ui/` (the compiled `agy_tokens/ui/dashboard.html` is committed directly in the package).
+
+### 1. Clone and install the CLI + hook/MCP entrypoints
+
+```bash
+git clone <your-repo-url> ~/projects/agy-tokens
+uv tool install --editable ~/projects/agy-tokens
+```
+
+This installs three commands into `~/.local/bin` (`agy-tokens`, `agy-tokens-hook`, `agy-tokens-mcp`).
+
+### 2. Register the Antigravity plugin
+
+Choose **one** of these two options:
+
+* **Option A — Register directly from your git clone (recommended for dev/versioning):**
+  Add `"agy-tokens"` to `~/.gemini/config/plugins.json`:
+
+  ```json
+  {
+    "entries": [
+      {
+        "path": "~/projects",
+        "include_only": ["agy-tokens"]
+      }
+    ]
+  }
+  ```
+
+* **Option B — Copy-install via Antigravity CLI:**
+
+  ```bash
+  agy plugin validate --strict ~/projects/agy-tokens
+  agy plugin install ~/projects/agy-tokens
+  ```
+
+> **Note:** If the newly registered plugin does not appear immediately in the Antigravity desktop UI, refresh or restart the Antigravity App once. Both the `Stop` hook and the MCP App server toggle on/off together with the plugin.
+
+### 3. Backfill existing local history
+
+```bash
+agy-tokens sync
+agy-tokens info
+```
+
+*(Tip: running `agy-tokens sync` from an Antigravity agent shell once also enriches historical conversations with exact titles, project IDs, and subagent parent links via the local `ConversationService` API.)*
+
+---
+
+## Using the In-App Dashboard (0 LLM Tokens)
+
+Once enabled in Antigravity App:
+
+- **Full-page view:** Click **Plugins → Token Tracker** in the left sidebar.
+- **Side panel beside chat:** Open **Overview → Plugins → Token Tracker** (or the side-panel **`+`** menu), and optionally right-click the tab → **Pin Tab**.
+- Click **↻ Sync** anytime to pull live mid-turn tokens; click any conversation row to inspect its models and subagents, or click any project to filter the dashboard.
+
+---
+
+## CLI Usage
 
 ```bash
 # Overview dashboard
@@ -18,25 +82,24 @@ agy-tokens summary --days 7
 
 # Breakdowns
 agy-tokens days --days 14
+agy-tokens days --all
 agy-tokens days --by-model --days 7
 agy-tokens models
 agy-tokens projects
 agy-tokens conversations --limit 25
 agy-tokens conversations --project jpz --no-rollup
 
-# Single conversation detail (full ID or prefix)
+# Single conversation detail (full UUID or prefix)
 agy-tokens show 04a6eb19
 
-# Manual incremental sync / full backfill
-agy-tokens sync
-agy-tokens sync --force
-
-# Machine-readable exports and exact counts
+# Exact comma-separated numbers & machine-readable exports
 agy-tokens days --exact
 agy-tokens days --format csv > daily_tokens.csv
 agy-tokens projects --format json
 
-# Database & hook status
+# Manual incremental sync & diagnostics
+agy-tokens sync
+agy-tokens sync --force
 agy-tokens info
 ```
 
@@ -47,9 +110,17 @@ agy-tokens info
 - `AGY_BRAIN_DIRS` — Colon-separated list of Antigravity brain directories to scan during `sync`.
 - `AGY_PROJECTS_DIR` — Override Antigravity projects config directory (default: `~/.gemini/config/projects`).
 - `AGY_HOOKS_FILE` — Override global hooks config path checked by `info` (default: `~/.gemini/config/hooks.json`).
+- `AGY_TOKENS_APP_HTML` — Override path to `dashboard.html` for fast UI iteration without reinstalling.
 
 ## Development
 
 ```bash
+# Python lint, formatting, type-check, and tests
 uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest
+
+# Rebuild single-file MCP App UI bundle (outputs agy_tokens/ui/dashboard.html)
+cd ui && npm install && npm run build
+
+# Validate the Antigravity plugin bundle
+agy plugin validate --strict .
 ```

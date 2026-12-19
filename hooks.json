@@ -1,0 +1,11 @@
+{
+  "agy-token-tracker": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/run-hook.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+"""Tests for the MCP App server, UI resource metadata, and dashboard/conversation tools."""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from agy_tokens.mcp_server import APP_URI, mcp, open_token_tracker, query_usage
+
+
+def _seed_mcp_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    db_path = tmp_path / "usage.db"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True)
+
+    conv_id = "eeee1111-1111-1111-1111-111111111111"
+    tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-19T14:00:00Z",
+                        "content": "<USER_REQUEST>Inspect MCP tokens</USER_REQUEST>",
+                    },
+                ),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-19T14:00:05Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 8000,
+                        "output_tokens": 500,
+                    },
+                ),
+            ],
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_dir))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_TOKENS_TZ", "UTC")
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
+    return conv_id
+
+
+def test_mcp_tool_and_resource_metadata_contract() -> None:
+    async def _inspect() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        tools = [t.model_dump(by_alias=True, exclude_none=True) for t in await mcp.list_tools()]
+        resources = [r.model_dump(by_alias=True, exclude_none=True) for r in await mcp.list_resources()]
+        return tools, resources
+
+    tools, resources = asyncio.run(_inspect())
+
+    tools_by_name = {t["name"]: t for t in tools}
+    assert set(tools_by_name) == {"open_token_tracker", "query_usage"}
+
+    launcher_meta = tools_by_name["open_token_tracker"]["_meta"]
+    assert isinstance(launcher_meta, dict)
+    assert launcher_meta["ui"] == {"resourceUri": APP_URI, "visibility": ["app"]}
+    entrypoints = launcher_meta["com.google.antigravity/ui"]["entrypoints"]
+    assert {e["type"] for e in entrypoints} == {"aux_pane", "global"}
+
+    query_meta = tools_by_name["query_usage"]["_meta"]
+    assert isinstance(query_meta, dict)
+    assert query_meta["ui"] == {"visibility": ["app"]}
+
+    assert len(resources) == 1
+    assert resources[0]["uri"] == APP_URI
+    assert resources[0]["mimeType"] == "text/html;profile=mcp-app"
+
+
+def test_open_token_tracker_and_query_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    conv_id = _seed_mcp_env(tmp_path, monkeypatch)
+
+    # Host entrypoint launches call open_token_tracker with {} (all defaults)
+    res = open_token_tracker()
+    assert not res.is_error
+    assert res.structured_content is not None
+    sc = res.structured_content
+    assert sc["view"] == "dashboard"
+    assert sc["summary"]["totals"]["total_tokens"] == 10500
+    assert sc["summary"]["totals"]["cache_hit_pct"] == 80.0
+    assert sc["spotlight"]["conversation"]["conversation_id"] == conv_id
+    assert len(sc["conversations"]) == 1
+
+    # App-only drill-down query for conversation detail
+    detail_res = query_usage(view="conversation", conversation_id=conv_id[:8])
+    assert not detail_res.is_error
+    assert detail_res.structured_content is not None
+    detail = detail_res.structured_content
+    assert detail["view"] == "conversation"
+    assert detail["title"] == "Inspect MCP tokens"
+    assert detail["totals"]["output"] == 500
+
+    # Missing conversation returns clean is_error without crashing
+    missing = query_usage(view="conversation", conversation_id="deadbeef")
+    assert missing.is_error is True

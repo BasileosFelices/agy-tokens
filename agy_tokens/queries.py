@@ -598,7 +598,7 @@ def query_conversation_detail(
     )
 
 
-def _is_hook_configured(hooks_file: Path) -> bool:
+def _has_agy_stop_hook(hooks_file: Path) -> bool:
     if not hooks_file.is_file():
         return False
     try:
@@ -616,16 +616,60 @@ def _is_hook_configured(hooks_file: Path) -> bool:
         for handler in stop_handlers:
             if isinstance(handler, dict):
                 cmd = handler.get("command")
-                if isinstance(cmd, str) and "agy-tokens" in cmd:
+                if isinstance(cmd, str) and ("agy-tokens" in cmd or "run-hook.sh" in cmd):
                     return True
     return False
 
 
+def _discover_plugin_hooks_files(config_dir: Path) -> list[Path]:
+    candidates: list[Path] = []
+    plugins_dir = config_dir / "plugins"
+    if plugins_dir.is_dir():
+        candidates.extend(sorted(plugins_dir.glob("*/hooks.json")))
+
+    plugins_json = config_dir / "plugins.json"
+    if plugins_json.is_file():
+        try:
+            manifest = json.loads(plugins_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        entries = manifest.get("entries") if isinstance(manifest, dict) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                raw_path = entry.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                base = Path(raw_path.strip()).expanduser()
+                include_only = entry.get("include_only")
+                if isinstance(include_only, list) and include_only:
+                    candidates.extend(
+                        base / item.strip() / "hooks.json"
+                        for item in include_only
+                        if isinstance(item, str) and item.strip()
+                    )
+                elif base.is_dir():
+                    candidates.extend(sorted(base.glob("*/hooks.json")))
+    return candidates
+
+
+def _find_configured_hook_file(hooks_file: Path) -> Path | None:
+    if _has_agy_stop_hook(hooks_file):
+        return hooks_file
+    for candidate in _discover_plugin_hooks_files(hooks_file.parent):
+        if _has_agy_stop_hook(candidate):
+            return candidate
+    return None
+
+
 def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | None) -> DbInfo:
-    """Inspect database statistics and global Stop hook configuration."""
+    """Inspect database statistics and Stop hook configuration (global or plugin)."""
     db_exists = db_path.is_file()
     db_size = db_path.stat().st_size if db_exists else 0
-    hook_ok = _is_hook_configured(hooks_file)
+    matched_hook = _find_configured_hook_file(hooks_file)
+    hook_ok = matched_hook is not None
+    effective_hooks_file = matched_hook if matched_hook is not None else hooks_file
 
     if conn is None:
         return DbInfo(
@@ -638,7 +682,7 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
             projects=0,
             earliest_at=None,
             latest_at=None,
-            hooks_file=hooks_file,
+            hooks_file=effective_hooks_file,
             hook_configured=hook_ok,
         )
 
@@ -664,6 +708,6 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
         projects=int(proj_row["cnt"]),
         earliest_at=str(inv_row["earliest"]) if inv_row["earliest"] else None,
         latest_at=str(inv_row["latest"]) if inv_row["latest"] else None,
-        hooks_file=hooks_file,
+        hooks_file=effective_hooks_file,
         hook_configured=hook_ok,
     )
