@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agy_tokens import pricing as pricing_mod
 from agy_tokens.mcp_server import APP_URI, mcp, open_token_tracker, query_usage
 
 
@@ -93,6 +94,10 @@ def test_open_token_tracker_and_query_usage(tmp_path: Path, monkeypatch: pytest.
     assert sc["view"] == "dashboard"
     assert sc["summary"]["totals"]["total_tokens"] == 10500
     assert sc["summary"]["totals"]["cache_hit_pct"] == 80.0
+    # 2000 * $3 + 8000 * $0.15 + 500 * $15 per 1M = 0.006 + 0.0012 + 0.0075 = 0.0147
+    assert sc["summary"]["totals"]["est_cost_usd"] == pytest.approx(0.0147)
+    assert sc["pricing"]["source"] == "bundled"
+    assert sc["models"][0]["rate"]["model_key"] == "gemini-4-neon"
     assert sc["spotlight"]["conversation"]["conversation_id"] == conv_id
     assert len(sc["conversations"]) == 1
 
@@ -104,6 +109,32 @@ def test_open_token_tracker_and_query_usage(tmp_path: Path, monkeypatch: pytest.
     assert detail["view"] == "conversation"
     assert detail["title"] == "Inspect MCP tokens"
     assert detail["totals"]["output"] == 500
+    assert detail["totals"]["est_cost_usd"] == pytest.approx(0.0147)
+
+    # On-demand pricing refresh via query_usage (monkeypatched, zero network)
+    pricing_file = tmp_path / "pricing.json"
+    monkeypatch.setenv("AGY_TOKENS_PRICING", str(pricing_file))
+
+    monkeypatch.setattr(
+        pricing_mod,
+        "fetch_pricing_rates",
+        lambda **_kwargs: {
+            "gemini-4-neon": pricing_mod.ModelRate("gemini-4-neon", 3.0, 0.15, 15.0, origin="fetched"),
+        },
+    )
+    refresh_res = query_usage(refresh_pricing=True)
+    assert not refresh_res.is_error
+    assert refresh_res.structured_content is not None
+    assert refresh_res.structured_content["pricing"]["source"] == "openrouter"
+    assert refresh_res.structured_content["pricing_updated"]["rates_fetched"] == 1
+
+    # Fetch errors surface cleanly via is_error
+    def _boom(**_kwargs: object) -> dict[str, object]:
+        raise pricing_mod.PricingError("network offline")
+
+    monkeypatch.setattr(pricing_mod, "fetch_pricing_rates", _boom)
+    err_res = query_usage(refresh_pricing=True)
+    assert err_res.is_error is True
 
     # Missing conversation returns clean is_error without crashing
     missing = query_usage(view="conversation", conversation_id="deadbeef")

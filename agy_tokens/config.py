@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_DB_REL = Path(".local/share/agy-tokens/usage.db")
+DEFAULT_PRICING_REL = Path(".local/share/agy-tokens/pricing.json")
 DEFAULT_PROJECTS_REL = Path(".gemini/config/projects")
 DEFAULT_HOOKS_REL = Path(".gemini/config/hooks.json")
 
@@ -47,12 +48,28 @@ class AppConfig:
     hooks_file: Path
     brain_dirs: tuple[tuple[str, Path], ...]
     timezone_name: str | None = None
+    pricing_path: Path | None = None
 
 
-def load_config(*, db_override: Path | None = None, tz_override: str | None = None) -> AppConfig:
+def resolve_pricing_path(config: AppConfig) -> Path:
+    """Return the configured pricing JSON path, defaulting to `~/.local/share/agy-tokens/pricing.json`."""
+    return config.pricing_path if config.pricing_path is not None else Path.home() / DEFAULT_PRICING_REL
+
+
+def load_config(
+    *,
+    db_override: Path | None = None,
+    tz_override: str | None = None,
+    pricing_override: Path | None = None,
+) -> AppConfig:
     """Resolve configuration from explicit overrides, environment variables, and defaults."""
     home = Path.home()
     db_path = db_override.expanduser() if db_override is not None else _env_path("AGY_TOKENS_DB", home / DEFAULT_DB_REL)
+    pricing_path = (
+        pricing_override.expanduser()
+        if pricing_override is not None
+        else _env_path("AGY_TOKENS_PRICING", home / DEFAULT_PRICING_REL)
+    )
     projects_dir = _env_path("AGY_PROJECTS_DIR", home / DEFAULT_PROJECTS_REL)
     hooks_file = _env_path("AGY_HOOKS_FILE", home / DEFAULT_HOOKS_REL)
     brain_dirs = _env_brain_dirs(home)
@@ -66,4 +83,5 @@ def load_config(*, db_override: Path | None = None, tz_override: str | None = No
         hooks_file=hooks_file,
         brain_dirs=brain_dirs,
         timezone_name=tz_name,
+        pricing_path=pricing_path,
     )

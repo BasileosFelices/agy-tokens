@@ -27,3 +27,9 @@ class StorageError(DomainError):
     """Raised when SQLite storage cannot be initialized or queried."""
 
     default_detail = "Database error"
+
+
+class PricingError(DomainError):
+    """Raised when pricing rates cannot be fetched or parsed."""
+
+    default_detail = "Pricing error"

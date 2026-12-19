@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from agy_tokens import pricing as pricing_mod
 from agy_tokens.cli import app
 
 runner = CliRunner()
@@ -80,16 +81,57 @@ def test_cli_sync_and_reports_respect_timezone(tmp_path: Path, monkeypatch: pyte
 
     res_csv = runner.invoke(app, ["models", "--format", "csv"])
     assert res_csv.exit_code == 0
-    assert "gemini-4-neon-xhigh,1,1500,8500,10000,85.0,400,10400" in res_csv.stdout
+    assert "gemini-4-neon-xhigh,1,1500,8500,10000,85.0,400,10400,0.011775" in res_csv.stdout
+
+    res_csv_costs = runner.invoke(app, ["models", "--costs", "--format", "csv"])
+    assert res_csv_costs.exit_code == 0
+    expected_cost_hdr = "est_input_cost_usd,est_cache_cost_usd,est_output_cost_usd,est_cost_usd,unpriced_calls"
+    assert expected_cost_hdr in res_csv_costs.stdout
+
+    res_costs_tbl = runner.invoke(app, ["models", "--costs"], env={"COLUMNS": "120"})
+    assert res_costs_tbl.exit_code == 0
+    assert "In $" in res_costs_tbl.stdout
+    assert "Est. $" in res_costs_tbl.stdout
 
     res_show = runner.invoke(app, ["show", "dddd1111", "--format", "json"])
     assert res_show.exit_code == 0
     detail = json.loads(res_show.stdout)
     assert detail["title"] == "Night coding"
     assert detail["totals"]["total_tokens"] == 10400
+    assert detail["totals"]["est_cost_usd"] == pytest.approx(0.011775)
 
     res_info = runner.invoke(app, ["info", "--format", "json"])
     assert res_info.exit_code == 0
     info_data = json.loads(res_info.stdout)
     assert info_data["invocations"] == 1
     assert info_data["hook_configured"] is False
+    assert info_data["pricing"]["source"] == "bundled"
+
+
+def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_env(tmp_path, monkeypatch)
+    pricing_file = tmp_path / "pricing.json"
+    monkeypatch.setenv("AGY_TOKENS_PRICING", str(pricing_file))
+    runner.invoke(app, ["sync", "--no-api"])
+
+    res_show = runner.invoke(app, ["pricing", "show", "--format", "json"])
+    assert res_show.exit_code == 0
+    data = json.loads(res_show.stdout)
+    assert data["metadata"]["source"] == "bundled"
+    assert data["db_models"][0]["model"] == "gemini-4-neon-xhigh"
+    assert data["db_models"][0]["matched_rate"]["model_key"] == "gemini-4-neon"
+
+    monkeypatch.setattr(
+        pricing_mod,
+        "fetch_pricing_rates",
+        lambda **_kwargs: {
+            "gemini-4-neon": pricing_mod.ModelRate("gemini-4-neon", 3.0, 0.15, 15.0, origin="fetched"),
+        },
+    )
+    res_upd = runner.invoke(app, ["pricing", "update", "--source", "openrouter"])
+    assert res_upd.exit_code == 0
+    assert pricing_file.is_file()
+
+    res_after = runner.invoke(app, ["pricing", "show", "--format", "json"])
+    assert res_after.exit_code == 0
+    assert json.loads(res_after.stdout)["metadata"]["source"] == "openrouter"

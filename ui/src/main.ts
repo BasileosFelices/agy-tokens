@@ -6,7 +6,34 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import './styles.css';
 
-interface TokenTotals {
+interface CostFields {
+  est_cost_usd?: number | null;
+  est_input_cost_usd?: number | null;
+  est_cache_cost_usd?: number | null;
+  est_output_cost_usd?: number | null;
+  priced_calls?: number;
+  unpriced_calls?: number;
+}
+
+interface ModelRate {
+  model_key: string;
+  input_per_1m: number;
+  cache_read_per_1m: number;
+  output_per_1m: number;
+  origin: 'bundled' | 'fetched' | 'override';
+}
+
+interface PricingMeta {
+  source: string;
+  fetched_at: string | null;
+  pricing_path: string | null;
+  bundled_count: number;
+  fetched_count: number;
+  override_count: number;
+  total_rates: number;
+}
+
+interface TokenTotals extends CostFields {
   calls: number;
   uncached_input: number;
   cache_read: number;
@@ -23,6 +50,7 @@ interface DayRow extends TokenTotals {
 
 interface ModelRow extends TokenTotals {
   model: string;
+  rate?: ModelRate | null;
 }
 
 interface ProjectRow extends TokenTotals {
@@ -60,6 +88,14 @@ interface DashboardPayload {
     transcripts_skipped: number;
     invocations_inserted: number;
     invocations_updated: number;
+  } | null;
+  pricing?: PricingMeta;
+  pricing_updated?: {
+    source: string;
+    fetched_at: string;
+    rates_fetched: number;
+    rates_changed: number;
+    overrides_preserved: number;
   } | null;
   summary: {
     totals: TokenTotals;
@@ -114,9 +150,11 @@ const state: {
   rollup: boolean;
   sortBy: 'recent' | 'total' | 'output' | 'uncached';
   exact: boolean;
+  costDetail: boolean;
   chartMode: 'all' | 'fresh';
   search: string;
   busy: boolean;
+  pricingBusy: boolean;
   error: string | null;
   activeDayIdx: number | null;
 } = {
@@ -129,9 +167,11 @@ const state: {
   rollup: true,
   sortBy: 'recent',
   exact: false,
+  costDetail: false,
   chartMode: 'all',
   search: '',
   busy: false,
+  pricingBusy: false,
   error: null,
   activeDayIdx: null,
 };
@@ -175,18 +215,71 @@ function fmtAxisDate(isoDate: string): string {
   return isoDate.slice(5);
 }
 
+function fmtUsd(amount: number): string {
+  if (amount === 0) return '$0.00';
+  if (Math.abs(amount) < 0.01) return `$${amount.toFixed(4)}`;
+  if (Math.abs(amount) >= 1000) return `$${amount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+  return `$${amount.toFixed(2)}`;
+}
+
+function fmtCost(row: CostFields, prefix = ''): string {
+  if (row.est_cost_usd === null || row.est_cost_usd === undefined) return '—';
+  const partial = (row.unpriced_calls ?? 0) > 0 && (row.priced_calls ?? 0) > 0;
+  return `${prefix}${fmtUsd(row.est_cost_usd)}${partial ? '*' : ''}`;
+}
+
+function fmtCostPart(val: number | null | undefined): string {
+  if (val === null || val === undefined) return '—';
+  return fmtUsd(val);
+}
+
+function costTooltip(row: CostFields): string {
+  if (row.est_cost_usd === null || row.est_cost_usd === undefined) {
+    return (row.unpriced_calls ?? 0) > 0 ? `${row.unpriced_calls} unpriced call(s)` : 'No pricing data';
+  }
+  const parts = [
+    `In ${fmtUsd(row.est_input_cost_usd ?? 0)}`,
+    `Cache ${fmtUsd(row.est_cache_cost_usd ?? 0)}`,
+    `Out ${fmtUsd(row.est_output_cost_usd ?? 0)}`,
+  ];
+  if ((row.unpriced_calls ?? 0) > 0) {
+    parts.push(`${row.unpriced_calls} unpriced excl.`);
+  }
+  return parts.join(' · ');
+}
+
+function fmtRateTriple(rate: ModelRate | null | undefined): string {
+  if (!rate) return '—';
+  return `${fmtUsd(rate.input_per_1m)} / ${fmtUsd(rate.cache_read_per_1m)} / ${fmtUsd(rate.output_per_1m)}`;
+}
+
 function sumTotals(rows: TokenTotals[]): TokenTotals {
   let calls = 0;
   let uncached = 0;
   let cached = 0;
   let output = 0;
+  let inUsd = 0;
+  let cacheUsd = 0;
+  let outUsd = 0;
+  let pricedCalls = 0;
+  let unpricedCalls = 0;
   for (const r of rows) {
     calls += r.calls;
     uncached += r.uncached_input;
     cached += r.cache_read;
     output += r.output;
+    if (r.est_cost_usd !== null && r.est_cost_usd !== undefined) {
+      inUsd += r.est_input_cost_usd ?? 0;
+      cacheUsd += r.est_cache_cost_usd ?? 0;
+      outUsd += r.est_output_cost_usd ?? 0;
+      pricedCalls += r.priced_calls ?? r.calls;
+      unpricedCalls += r.unpriced_calls ?? 0;
+    } else {
+      unpricedCalls += r.unpriced_calls ?? r.calls;
+    }
   }
   const totalIn = uncached + cached;
+  const hasPriced = pricedCalls > 0;
   return {
     calls,
     uncached_input: uncached,
@@ -195,6 +288,12 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
     cache_hit_pct: totalIn > 0 ? Math.round((cached / totalIn) * 1000) / 10 : 0,
     output,
     total_tokens: totalIn + output,
+    est_cost_usd: hasPriced ? inUsd + cacheUsd + outUsd : null,
+    est_input_cost_usd: hasPriced ? inUsd : null,
+    est_cache_cost_usd: hasPriced ? cacheUsd : null,
+    est_output_cost_usd: hasPriced ? outUsd : null,
+    priced_calls: pricedCalls,
+    unpriced_calls: unpricedCalls,
   };
 }
 
@@ -205,8 +304,9 @@ function applyHostContext(ctx: ReturnType<App['getHostContext']>): void {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
-async function fetchDashboard(syncFirst = false): Promise<void> {
+async function fetchDashboard(syncFirst = false, refreshPricing = false): Promise<void> {
   state.busy = true;
+  if (refreshPricing) state.pricingBusy = true;
   state.error = null;
   render();
   try {
@@ -220,6 +320,7 @@ async function fetchDashboard(syncFirst = false): Promise<void> {
         rollup: state.rollup,
         sort_by: state.sortBy,
         sync_first: syncFirst,
+        refresh_pricing: refreshPricing,
       },
     });
     if (res.isError) {
@@ -234,6 +335,7 @@ async function fetchDashboard(syncFirst = false): Promise<void> {
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
     state.busy = false;
+    state.pricingBusy = false;
     render();
   }
 }
@@ -266,14 +368,18 @@ async function fetchConversationDetail(convId: string): Promise<void> {
 }
 
 function formatDayReadout(day: DayRow): string {
-  return [
+  const parts = [
     `<span class="readout-strong">${esc(day.date)} (${esc(day.weekday)})</span>`,
     `<span>${day.calls.toLocaleString()} calls</span>`,
     `<span><span class="dot uncached"></span> ${fmtTokens(day.uncached_input)} uncached</span>`,
     `<span><span class="dot cached"></span> ${fmtTokens(day.cache_read)} cached (${day.cache_hit_pct.toFixed(1)}%)</span>`,
     `<span><span class="dot output"></span> ${fmtTokens(day.output)} out</span>`,
     `<span class="readout-strong">${fmtTokens(day.total_tokens)} total</span>`,
-  ].join('<span class="readout-sep">·</span>');
+  ];
+  if (day.est_cost_usd !== null && day.est_cost_usd !== undefined) {
+    parts.push(`<span class="c-muted" title="${esc(costTooltip(day))}">${fmtCost(day, '~')}</span>`);
+  }
+  return parts.join('<span class="readout-sep">·</span>');
 }
 
 function renderChart(days: DayRow[]): string {
@@ -356,11 +462,17 @@ function renderMetricStrip(
   const avgOut = t.calls > 0 ? fmtTokens(Math.round(t.output / t.calls)) : '0';
   const convLabel = `${rootConvs.toLocaleString()} convs${subagents ? ` (+${subagents} sub)` : ''}`;
 
+  const costPill =
+    t.est_cost_usd !== null && t.est_cost_usd !== undefined
+      ? `<button class="cost-pill" id="btn-cost-pill" type="button" title="${esc(costTooltip(t))}">Est. API ${fmtCost(t, '~')}</button>`
+      : '';
+
   return `<section class="metric-strip">
     <div class="metric-item">
       <div class="metric-label">Total tokens</div>
       <div class="metric-value">${fmtTokens(t.total_tokens)}</div>
       <div class="metric-sub">${t.calls.toLocaleString()} calls · ${convLabel}</div>
+      ${costPill}
     </div>
     <div class="metric-item">
       <div class="metric-label"><span class="dot uncached"></span>Uncached input</div>
@@ -378,6 +490,46 @@ function renderMetricStrip(
       <div class="metric-sub">${avgOut} avg / call</div>
     </div>
   </section>`;
+}
+
+function metricHeaders(includeRate = false): string {
+  if (state.costDetail) {
+    return `${includeRate ? '<th class="num">Rate / 1M</th>' : ''}<th class="num">Calls</th><th class="num">Total</th><th class="num">In $</th><th class="num">Cache $</th><th class="num">Out $</th><th class="num">Est. $</th>`;
+  }
+  return `<th class="num">Calls</th><th class="num">Uncached</th><th class="num">Cached</th><th class="num">Cache%</th><th class="num">Output</th><th class="num">Total</th><th class="num">Est. $</th>`;
+}
+
+function metricCells(r: TokenTotals, rate?: ModelRate | null, includeRate = false): string {
+  if (state.costDetail) {
+    const rateCell = includeRate
+      ? `<td class="num c-muted mono" title="${esc(rate ? `${rate.model_key} (${rate.origin})` : 'Unpriced')}">${esc(fmtRateTriple(rate))}</td>`
+      : '';
+    return `${rateCell}<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.total_tokens)}</td><td class="num num-secondary">${fmtCostPart(r.est_input_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_cache_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_output_cost_usd)}</td><td class="num num-primary" title="${esc(costTooltip(r))}">${fmtCost(r)}</td>`;
+  }
+  return `<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.uncached_input)}</td><td class="num num-secondary">${fmtTokens(r.cache_read)}</td><td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td><td class="num num-secondary">${fmtTokens(r.output)}</td><td class="num num-primary">${fmtTokens(r.total_tokens)}</td><td class="num num-cost" title="${esc(costTooltip(r))}">${fmtCost(r)}</td>`;
+}
+
+function metricFooterCells(tot: TokenTotals, includeRate = false): string {
+  if (state.costDetail) {
+    return `${includeRate ? '<td></td>' : ''}<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num">${fmtCostPart(tot.est_input_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_cache_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_output_cost_usd)}</td><td class="num" title="${esc(costTooltip(tot))}">${fmtCost(tot)}</td>`;
+  }
+  return `<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.uncached_input)}</td><td class="num">${fmtTokens(tot.cache_read)}</td><td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td><td class="num">${fmtTokens(tot.output)}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num num-cost" title="${esc(costTooltip(tot))}">${fmtCost(tot)}</td>`;
+}
+
+function renderPricingBar(data: DashboardPayload, unpricedCalls: number): string {
+  const pm = data.pricing;
+  const sourceLabel = pm?.source && pm.source !== 'bundled'
+    ? `${pm.source}${pm.fetched_at ? ` · updated ${pm.fetched_at.slice(0, 10)}` : ''}`
+    : 'bundled defaults';
+  const overrideNote = pm && pm.override_count > 0 ? ` · ${pm.override_count} override(s)` : '';
+  const unpricedNote = unpricedCalls > 0 ? ` · * excludes ${unpricedCalls.toLocaleString()} unpriced call(s)` : '';
+  const updatedNote = data.pricing_updated
+    ? ` · refreshed (${data.pricing_updated.rates_changed} changed)`
+    : '';
+  return `<div class="pricing-bar">
+    <span class="c-muted">Rates: ${esc(sourceLabel)}${esc(overrideNote)}${esc(unpricedNote)}${esc(updatedNote)}</span>
+    <button class="btn ghost" id="btn-refresh-pricing" ${state.busy ? 'disabled' : ''}>${state.pricingBusy ? 'Refreshing…' : '↻ Refresh rates'}</button>
+  </div>`;
 }
 
 function renderTable(data: DashboardPayload): string {
@@ -399,12 +551,7 @@ function renderTable(data: DashboardPayload): string {
       <thead><tr>
         <th>Conversation</th>
         <th>Project</th>
-        <th class="num">Calls</th>
-        <th class="num">Uncached</th>
-        <th class="num">Cached</th>
-        <th class="num">Cache%</th>
-        <th class="num">Output</th>
-        <th class="num">Total</th>
+        ${metricHeaders()}
       </tr></thead>
       <tbody>${rows
         .map(
@@ -413,26 +560,16 @@ function renderTable(data: DashboardPayload): string {
           ${r.is_subagent ? '<span class="badge">sub</span> ' : ''}${esc(r.title)}${r.subagent_count > 0 ? `<span class="badge">+${r.subagent_count}</span>` : ''}
         </td>
         <td class="cell-project c-dim" title="${esc(r.project_name)}">${esc(r.project_name)}</td>
-        <td class="num num-secondary">${r.calls.toLocaleString()}</td>
-        <td class="num num-secondary">${fmtTokens(r.uncached_input)}</td>
-        <td class="num num-secondary">${fmtTokens(r.cache_read)}</td>
-        <td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num num-secondary">${fmtTokens(r.output)}</td>
-        <td class="num num-primary">${fmtTokens(r.total_tokens)}</td>
+        ${metricCells(r)}
       </tr>`,
         )
         .join('')}</tbody>
       <tfoot><tr>
         <td>Total (${rows.length})</td>
         <td></td>
-        <td class="num">${tot.calls.toLocaleString()}</td>
-        <td class="num">${fmtTokens(tot.uncached_input)}</td>
-        <td class="num">${fmtTokens(tot.cache_read)}</td>
-        <td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num">${fmtTokens(tot.output)}</td>
-        <td class="num">${fmtTokens(tot.total_tokens)}</td>
+        ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>`;
+    </table></div>${state.costDetail ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
   }
 
   if (state.tab === 'projects') {
@@ -445,38 +582,23 @@ function renderTable(data: DashboardPayload): string {
       <thead><tr>
         <th>Project</th>
         <th class="num">Convs</th>
-        <th class="num">Calls</th>
-        <th class="num">Uncached</th>
-        <th class="num">Cached</th>
-        <th class="num">Cache%</th>
-        <th class="num">Output</th>
-        <th class="num">Total</th>
+        ${metricHeaders()}
       </tr></thead>
       <tbody>${rows
         .map(
           (r) => `<tr class="clickable-row" data-filter-project="${esc(r.project_name)}">
         <td class="cell-project">${esc(r.project_name)}</td>
         <td class="num num-secondary">${r.root_conversations}${r.subagents ? `+${r.subagents}` : ''}</td>
-        <td class="num num-secondary">${r.calls.toLocaleString()}</td>
-        <td class="num num-secondary">${fmtTokens(r.uncached_input)}</td>
-        <td class="num num-secondary">${fmtTokens(r.cache_read)}</td>
-        <td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num num-secondary">${fmtTokens(r.output)}</td>
-        <td class="num num-primary">${fmtTokens(r.total_tokens)}</td>
+        ${metricCells(r)}
       </tr>`,
         )
         .join('')}</tbody>
       <tfoot><tr>
         <td>Total (${rows.length})</td>
         <td class="num">${rows.reduce((a, r) => a + r.root_conversations, 0)}</td>
-        <td class="num">${tot.calls.toLocaleString()}</td>
-        <td class="num">${fmtTokens(tot.uncached_input)}</td>
-        <td class="num">${fmtTokens(tot.cache_read)}</td>
-        <td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num">${fmtTokens(tot.output)}</td>
-        <td class="num">${fmtTokens(tot.total_tokens)}</td>
+        ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>`;
+    </table></div>${state.costDetail ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
   }
 
   if (state.tab === 'models') {
@@ -488,12 +610,7 @@ function renderTable(data: DashboardPayload): string {
       <thead><tr>
         <th>Model</th>
         <th>Share</th>
-        <th class="num">Calls</th>
-        <th class="num">Uncached</th>
-        <th class="num">Cached</th>
-        <th class="num">Cache%</th>
-        <th class="num">Output</th>
-        <th class="num">Total</th>
+        ${metricHeaders(true)}
       </tr></thead>
       <tbody>${rows
         .map((r) => {
@@ -501,26 +618,16 @@ function renderTable(data: DashboardPayload): string {
           return `<tr class="clickable-row" data-filter-model="${esc(r.model)}">
         <td class="mono">${esc(r.model)}</td>
         <td><span class="share-bar-bg"><span class="share-bar-fill" style="width:${Math.min(100, share).toFixed(1)}%"></span></span><span class="c-dim">${share.toFixed(1)}%</span></td>
-        <td class="num num-secondary">${r.calls.toLocaleString()}</td>
-        <td class="num num-secondary">${fmtTokens(r.uncached_input)}</td>
-        <td class="num num-secondary">${fmtTokens(r.cache_read)}</td>
-        <td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num num-secondary">${fmtTokens(r.output)}</td>
-        <td class="num num-primary">${fmtTokens(r.total_tokens)}</td>
+        ${metricCells(r, r.rate, true)}
       </tr>`;
         })
         .join('')}</tbody>
       <tfoot><tr>
         <td>Total (${rows.length})</td>
         <td class="c-dim">100%</td>
-        <td class="num">${tot.calls.toLocaleString()}</td>
-        <td class="num">${fmtTokens(tot.uncached_input)}</td>
-        <td class="num">${fmtTokens(tot.cache_read)}</td>
-        <td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td>
-        <td class="num">${fmtTokens(tot.output)}</td>
-        <td class="num">${fmtTokens(tot.total_tokens)}</td>
+        ${metricFooterCells(tot, true)}
       </tr></tfoot>
-    </table></div>`;
+    </table></div>${state.costDetail ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
   }
 
   // days tab
@@ -531,38 +638,23 @@ function renderTable(data: DashboardPayload): string {
     <thead><tr>
       <th>Date</th>
       <th>Day</th>
-      <th class="num">Calls</th>
-      <th class="num">Uncached</th>
-      <th class="num">Cached</th>
-      <th class="num">Cache%</th>
-      <th class="num">Output</th>
-      <th class="num">Total</th>
+      ${metricHeaders()}
     </tr></thead>
     <tbody>${rows
       .map(
         (r) => `<tr>
       <td class="mono">${esc(r.date)}</td>
       <td class="c-dim">${esc(r.weekday)}</td>
-      <td class="num num-secondary">${r.calls.toLocaleString()}</td>
-      <td class="num num-secondary">${fmtTokens(r.uncached_input)}</td>
-      <td class="num num-secondary">${fmtTokens(r.cache_read)}</td>
-      <td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td>
-      <td class="num num-secondary">${fmtTokens(r.output)}</td>
-      <td class="num num-primary">${fmtTokens(r.total_tokens)}</td>
+      ${metricCells(r)}
     </tr>`,
       )
       .join('')}</tbody>
     <tfoot><tr>
       <td>Total</td>
       <td class="c-dim">${rows.length}d</td>
-      <td class="num">${tot.calls.toLocaleString()}</td>
-      <td class="num">${fmtTokens(tot.uncached_input)}</td>
-      <td class="num">${fmtTokens(tot.cache_read)}</td>
-      <td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td>
-      <td class="num">${fmtTokens(tot.output)}</td>
-      <td class="num">${fmtTokens(tot.total_tokens)}</td>
+      ${metricFooterCells(tot)}
     </tr></tfoot>
-  </table></div>`;
+  </table></div>${state.costDetail ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
 }
 
 function renderDetail(d: ConversationDetailPayload): string {
@@ -573,24 +665,14 @@ function renderDetail(d: ConversationDetailPayload): string {
           <thead><tr>
             <th>ID</th>
             <th>Subagent</th>
-            <th class="num">Calls</th>
-            <th class="num">Uncached</th>
-            <th class="num">Cached</th>
-            <th class="num">Cache%</th>
-            <th class="num">Output</th>
-            <th class="num">Total</th>
+            ${metricHeaders()}
           </tr></thead>
           <tbody>${d.subagents
             .map(
               (s) => `<tr class="clickable-row" data-open-conv="${esc(s.conversation_id)}">
             <td class="mono c-muted">${esc(s.conversation_id.slice(0, 8))}</td>
             <td class="cell-title" title="${esc(s.title)}">${esc(s.title)}</td>
-            <td class="num num-secondary">${s.calls.toLocaleString()}</td>
-            <td class="num num-secondary">${fmtTokens(s.uncached_input)}</td>
-            <td class="num num-secondary">${fmtTokens(s.cache_read)}</td>
-            <td class="num ${cacheClass(s.cache_hit_pct)}">${s.cache_hit_pct.toFixed(1)}%</td>
-            <td class="num num-secondary">${fmtTokens(s.output)}</td>
-            <td class="num num-primary">${fmtTokens(s.total_tokens)}</td>
+            ${metricCells(s)}
           </tr>`,
             )
             .join('')}</tbody>
@@ -602,7 +684,10 @@ function renderDetail(d: ConversationDetailPayload): string {
     <div class="header-block">
       <div class="topbar">
         <button class="btn ghost" id="btn-back">← All usage</button>
-        <button class="btn ${state.exact ? 'active-toggle' : ''}" id="btn-exact">${state.exact ? 'Exact' : 'Compact'}</button>
+        <div class="controls-row">
+          <button class="btn ${state.costDetail ? 'active-toggle' : ''}" id="btn-costs" title="Toggle detailed API cost breakdown">Costs</button>
+          <button class="btn ${state.exact ? 'active-toggle' : ''}" id="btn-exact">${state.exact ? 'Exact' : 'Compact'}</button>
+        </div>
       </div>
       <div class="detail-meta">
         <h1 class="detail-title">${esc(d.title)}</h1>
@@ -625,23 +710,13 @@ function renderDetail(d: ConversationDetailPayload): string {
       <div class="table-wrap"><table>
         <thead><tr>
           <th>Model</th>
-          <th class="num">Calls</th>
-          <th class="num">Uncached</th>
-          <th class="num">Cached</th>
-          <th class="num">Cache%</th>
-          <th class="num">Output</th>
-          <th class="num">Total</th>
+          ${metricHeaders(true)}
         </tr></thead>
         <tbody>${d.by_model
           .map(
             (m) => `<tr>
           <td class="mono">${esc(m.model)}</td>
-          <td class="num num-secondary">${m.calls.toLocaleString()}</td>
-          <td class="num num-secondary">${fmtTokens(m.uncached_input)}</td>
-          <td class="num num-secondary">${fmtTokens(m.cache_read)}</td>
-          <td class="num ${cacheClass(m.cache_hit_pct)}">${m.cache_hit_pct.toFixed(1)}%</td>
-          <td class="num num-secondary">${fmtTokens(m.output)}</td>
-          <td class="num num-primary">${fmtTokens(m.total_tokens)}</td>
+          ${metricCells(m, m.rate, true)}
         </tr>`,
           )
           .join('')}</tbody>
@@ -699,6 +774,7 @@ function render(): void {
               )
               .join('')}
           </div>
+          <button class="btn ${state.costDetail ? 'active-toggle' : ''}" id="btn-costs" title="Toggle detailed API cost breakdown">Costs</button>
           <button class="btn ${state.exact ? 'active-toggle' : ''}" id="btn-exact" title="Toggle exact vs compact numbers">${state.exact ? 'Exact' : 'Compact'}</button>
           <button class="btn" id="btn-sync" ${state.busy ? 'disabled' : ''}>↻ Sync</button>
         </div>
@@ -779,6 +855,14 @@ function bindDetailEvents(): void {
     state.detail = null;
     render();
   });
+  document.getElementById('btn-costs')?.addEventListener('click', () => {
+    state.costDetail = !state.costDetail;
+    render();
+  });
+  document.getElementById('btn-cost-pill')?.addEventListener('click', () => {
+    state.costDetail = !state.costDetail;
+    render();
+  });
   document.getElementById('btn-exact')?.addEventListener('click', () => {
     state.exact = !state.exact;
     render();
@@ -813,6 +897,20 @@ function bindDashboardEvents(data: DashboardPayload): void {
       render();
     });
   }
+
+  document.getElementById('btn-costs')?.addEventListener('click', () => {
+    state.costDetail = !state.costDetail;
+    render();
+  });
+
+  document.getElementById('btn-cost-pill')?.addEventListener('click', () => {
+    state.costDetail = !state.costDetail;
+    render();
+  });
+
+  document.getElementById('btn-refresh-pricing')?.addEventListener('click', () => {
+    void fetchDashboard(false, true);
+  });
 
   document.getElementById('btn-exact')?.addEventListener('click', () => {
     state.exact = !state.exact;

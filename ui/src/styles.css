@@ -699,3 +699,37 @@ tfoot td {
   text-align: center;
   color: var(--fg-3);
 }
+
+/* Subtle secondary API cost styles */
+.cost-pill {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.cost-pill:hover {
+  color: var(--fg-1);
+}
+
+td.num-cost {
+  color: var(--fg-3);
+  font-weight: 400;
+}
+
+.pricing-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 8px;
+  font-size: 11.5px;
+}

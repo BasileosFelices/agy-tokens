@@ -13,6 +13,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.queries import (
     ConversationDetail,
     ConversationRow,
@@ -34,6 +35,10 @@ _THOUSAND = 1_000
 _CACHE_HIGH_PCT = 75.0
 _CACHE_MID_PCT = 40.0
 _BYTES_KB = 1024.0
+_TINY_USD_THRESHOLD = 0.01
+_THOUSAND_USD_THRESHOLD = 1000.0
+_RATE_MIN_DECIMALS = 2
+_RATE_SUBCENT_EPS = 1e-9
 
 
 def fmt_tokens(value: int, *, exact: bool = False) -> str:
@@ -80,7 +85,61 @@ def fmt_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def _add_token_columns(table: Table, *, include_total_input: bool = True) -> None:
+def fmt_usd(amount: float) -> str:
+    """Format a USD cost value concisely."""
+    if amount == 0.0:
+        return "$0.00"
+    if abs(amount) < _TINY_USD_THRESHOLD:
+        return f"${amount:.4f}"
+    if abs(amount) >= _THOUSAND_USD_THRESHOLD:
+        return f"${amount:,.2f}"
+    return f"${amount:.2f}"
+
+
+def fmt_cost(cost: CostBreakdown, *, prefix: str = "", bold: bool = False) -> Text:
+    """Render an estimated API cost with subtle secondary styling by default."""
+    if cost.is_unpriced or (cost.priced_calls == 0 and cost.unpriced_calls == 0):
+        return Text("—", style="dim")
+    suffix = "*" if cost.is_partial else ""
+    style = "bold" if bold else "dim yellow"
+    return Text(f"{prefix}{fmt_usd(cost.total_usd)}{suffix}", style=style)
+
+
+def fmt_cost_part(amount: float, *, has_priced: bool) -> Text:
+    """Render one component (input/cache/output) of a cost breakdown."""
+    if not has_priced:
+        return Text("—", style="dim")
+    return Text(fmt_usd(amount))
+
+
+def fmt_rate_usd(amount: float) -> str:
+    """Format a per-1M-token USD rate without hiding sub-cent precision (e.g. `$0.075`)."""
+    if amount == 0.0:
+        return "$0.00"
+    if abs(amount - round(amount, _RATE_MIN_DECIMALS)) < _RATE_SUBCENT_EPS:
+        return f"${amount:,.2f}"
+    text = f"{amount:.6f}".rstrip("0")
+    if len(text.split(".", 1)[1]) < _RATE_MIN_DECIMALS:
+        text = f"{amount:.2f}"
+    return f"${text}"
+
+
+def fmt_rate_triple(rate: ModelRate | None) -> str:
+    """Format `in/cache/out` USD per 1M tokens for compact display."""
+    if rate is None:
+        return "—"
+    return (
+        f"{fmt_rate_usd(rate.input_per_1m)}/{fmt_rate_usd(rate.cache_read_per_1m)}/{fmt_rate_usd(rate.output_per_1m)}"
+    )
+
+
+def _print_partial_cost_footnote(console: Console, costs: Sequence[CostBreakdown]) -> None:
+    unpriced_total = sum(c.unpriced_calls for c in costs)
+    if unpriced_total > 0:
+        console.print(f"[dim]* Excludes {unpriced_total:,} unpriced call(s) with unknown/unmapped model rates.[/dim]")
+
+
+def _add_token_columns(table: Table, *, include_total_input: bool = True, include_est_cost: bool = True) -> None:
     table.add_column("Calls", justify="right", style="dim", no_wrap=True)
     table.add_column("Uncached", justify="right", style="cyan", no_wrap=True)
     table.add_column("Cached", justify="right", style="green", no_wrap=True)
@@ -89,9 +148,28 @@ def _add_token_columns(table: Table, *, include_total_input: bool = True) -> Non
     table.add_column("Cache%", justify="right", no_wrap=True)
     table.add_column("Output", justify="right", style="magenta", no_wrap=True)
     table.add_column("Total", justify="right", style="bold", no_wrap=True)
+    if include_est_cost:
+        table.add_column("Est. $", justify="right", no_wrap=True)
 
 
-def _token_cells(totals: TokenTotals, *, exact: bool, include_total_input: bool = True) -> list[str | Text]:
+def _add_cost_columns(table: Table, *, include_rate: bool = False) -> None:
+    table.add_column("Calls", justify="right", style="dim", no_wrap=True)
+    table.add_column("Total", justify="right", no_wrap=True)
+    if include_rate:
+        table.add_column("$/1M", justify="right", style="dim", no_wrap=True)
+    table.add_column("In $", justify="right", style="cyan", no_wrap=True)
+    table.add_column("Cache $", justify="right", style="green", no_wrap=True)
+    table.add_column("Out $", justify="right", style="magenta", no_wrap=True)
+    table.add_column("Est. $", justify="right", style="bold", no_wrap=True)
+
+
+def _token_cells(
+    totals: TokenTotals,
+    *,
+    exact: bool,
+    include_total_input: bool = True,
+    cost: CostBreakdown | None = None,
+) -> list[str | Text]:
     cells: list[str | Text] = [
         f"{totals.calls:,}",
         fmt_tokens(totals.uncached_input, exact=exact),
@@ -104,6 +182,32 @@ def _token_cells(totals: TokenTotals, *, exact: bool, include_total_input: bool 
             fmt_cache_pct(totals.cache_hit_pct),
             fmt_tokens(totals.output, exact=exact),
             fmt_tokens(totals.total_tokens, exact=exact),
+        ],
+    )
+    if cost is not None:
+        cells.append(fmt_cost(cost))
+    return cells
+
+
+def _cost_cells(
+    totals: TokenTotals,
+    cost: CostBreakdown,
+    *,
+    exact: bool,
+    rate_label: str | None = None,
+) -> list[str | Text]:
+    cells: list[str | Text] = [
+        f"{totals.calls:,}",
+        fmt_tokens(totals.total_tokens, exact=exact),
+    ]
+    if rate_label is not None:
+        cells.append(rate_label)
+    cells.extend(
+        [
+            fmt_cost_part(cost.input_usd, has_priced=cost.has_priced),
+            fmt_cost_part(cost.cache_read_usd, has_priced=cost.has_priced),
+            fmt_cost_part(cost.output_usd, has_priced=cost.has_priced),
+            fmt_cost(cost, bold=True),
         ],
     )
     return cells
@@ -129,6 +233,7 @@ def render_summary(
     tz: tzinfo,
     title: str,
     exact: bool = False,
+    cost_detail: bool = False,
 ) -> None:
     """Render the high-level token overview dashboard."""
     t = data.totals
@@ -159,6 +264,18 @@ def render_summary(
         f"{data.root_conversations:,} convs (+{data.subagents:,} sub)",
         f"{data.distinct_projects} projects · {data.distinct_models} models",
     )
+    c = data.cost
+    if cost_detail and c.has_priced:
+        cost_note = f"{fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · {fmt_usd(c.output_usd)} out"
+        if c.unpriced_calls > 0:
+            cost_note += f" ({c.unpriced_calls:,} unpriced excl.)"
+    elif c.is_unpriced:
+        cost_note = f"{c.unpriced_calls:,} unpriced call(s)"
+    elif c.is_partial:
+        cost_note = f"{c.unpriced_calls:,} unpriced calls excluded"
+    else:
+        cost_note = "standard rates"
+    overview.add_row("Est. API cost", fmt_cost(c, prefix="~", bold=cost_detail), cost_note)
     console.print(Panel(overview, title=title, border_style="blue", expand=False))
 
     if data.top_models:
@@ -167,11 +284,19 @@ def render_summary(
             list(data.top_models),
             title="Top Models",
             exact=exact,
+            cost_detail=cost_detail,
             show_footer=False,
             grand_total_tokens=t.total_tokens,
         )
     if data.top_projects:
-        render_projects(console, list(data.top_projects), title="Top Projects", exact=exact, show_footer=False)
+        render_projects(
+            console,
+            list(data.top_projects),
+            title="Top Projects",
+            exact=exact,
+            cost_detail=cost_detail,
+            show_footer=False,
+        )
 
 
 def render_days(
@@ -181,6 +306,7 @@ def render_days(
     by_model: bool = False,
     title: str = "Token Usage by Day",
     exact: bool = False,
+    cost_detail: bool = False,
 ) -> None:
     """Render daily token usage table."""
     if not rows:
@@ -192,11 +318,16 @@ def render_days(
     table.add_column("Day", style="dim", no_wrap=True, footer=f"{len({r.day for r in rows})}d")
     if by_model:
         table.add_column("Model", style="yellow", no_wrap=True)
-    _add_token_columns(table)
 
     grand = sum_totals([r.totals for r in rows])
-    footer_cells = _token_cells(grand, exact=exact)
+    grand_cost = sum_costs([r.cost for r in rows])
     offset = 3 if by_model else 2
+    if cost_detail:
+        _add_cost_columns(table)
+        footer_cells = _cost_cells(grand, grand_cost, exact=exact)
+    else:
+        _add_token_columns(table)
+        footer_cells = _token_cells(grand, exact=exact, cost=grand_cost)
     for idx, val in enumerate(footer_cells):
         table.columns[offset + idx].footer = val
 
@@ -204,9 +335,15 @@ def render_days(
         lead: list[str | Text] = [r.day, r.weekday]
         if by_model:
             lead.append(r.model or "unknown")
-        table.add_row(*lead, *_token_cells(r.totals, exact=exact))
+        cells = (
+            _cost_cells(r.totals, r.cost, exact=exact)
+            if cost_detail
+            else _token_cells(r.totals, exact=exact, cost=r.cost)
+        )
+        table.add_row(*lead, *cells)
 
     console.print(table)
+    _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_models(
@@ -215,6 +352,7 @@ def render_models(
     *,
     title: str = "Token Usage by Model",
     exact: bool = False,
+    cost_detail: bool = False,
     show_footer: bool = True,
     grand_total_tokens: int | None = None,
 ) -> None:
@@ -224,22 +362,35 @@ def render_models(
         return
 
     grand = sum_totals([r.totals for r in rows])
+    grand_cost = sum_costs([r.cost for r in rows])
     denom = grand_total_tokens if grand_total_tokens is not None else grand.total_tokens
 
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Model", style="yellow", no_wrap=True, footer="TOTAL")
     table.add_column("Share", justify="right", style="dim", no_wrap=True, footer="100.0%")
-    _add_token_columns(table)
-
-    if show_footer:
-        for idx, val in enumerate(_token_cells(grand, exact=exact)):
-            table.columns[2 + idx].footer = val
+    if cost_detail:
+        _add_cost_columns(table, include_rate=True)
+        if show_footer:
+            for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact, rate_label="")):
+                table.columns[2 + idx].footer = val
+    else:
+        _add_token_columns(table)
+        if show_footer:
+            for idx, val in enumerate(_token_cells(grand, exact=exact, cost=grand_cost)):
+                table.columns[2 + idx].footer = val
 
     for r in rows:
         share = (r.totals.total_tokens / denom * 100.0) if denom > 0 else 0.0
-        table.add_row(r.model, f"{share:4.1f}%", *_token_cells(r.totals, exact=exact))
+        cells = (
+            _cost_cells(r.totals, r.cost, exact=exact, rate_label=fmt_rate_triple(r.matched_rate))
+            if cost_detail
+            else _token_cells(r.totals, exact=exact, cost=r.cost)
+        )
+        table.add_row(r.model, f"{share:4.1f}%", *cells)
 
     console.print(table)
+    if show_footer:
+        _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_projects(
@@ -248,6 +399,7 @@ def render_projects(
     *,
     title: str = "Token Usage by Project",
     exact: bool = False,
+    cost_detail: bool = False,
     show_footer: bool = True,
 ) -> None:
     """Render project token breakdown table."""
@@ -256,6 +408,7 @@ def render_projects(
         return
 
     grand = sum_totals([r.totals for r in rows])
+    grand_cost = sum_costs([r.cost for r in rows])
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Project", style="bold blue", no_wrap=True, max_width=24, overflow="ellipsis", footer="TOTAL")
     table.add_column(
@@ -265,17 +418,29 @@ def render_projects(
         no_wrap=True,
         footer=f"{sum(r.root_conversations for r in rows):,}",
     )
-    _add_token_columns(table)
-
-    if show_footer:
-        for idx, val in enumerate(_token_cells(grand, exact=exact)):
-            table.columns[2 + idx].footer = val
+    if cost_detail:
+        _add_cost_columns(table)
+        if show_footer:
+            for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact)):
+                table.columns[2 + idx].footer = val
+    else:
+        _add_token_columns(table)
+        if show_footer:
+            for idx, val in enumerate(_token_cells(grand, exact=exact, cost=grand_cost)):
+                table.columns[2 + idx].footer = val
 
     for r in rows:
         conv_label = f"{r.root_conversations:,}" + (f"+{r.subagents}" if r.subagents else "")
-        table.add_row(r.project_name, conv_label, *_token_cells(r.totals, exact=exact))
+        cells = (
+            _cost_cells(r.totals, r.cost, exact=exact)
+            if cost_detail
+            else _token_cells(r.totals, exact=exact, cost=r.cost)
+        )
+        table.add_row(r.project_name, conv_label, *cells)
 
     console.print(table)
+    if show_footer:
+        _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_conversations(
@@ -285,6 +450,7 @@ def render_conversations(
     tz: tzinfo,
     title: str = "Token Usage by Conversation",
     exact: bool = False,
+    cost_detail: bool = False,
     max_title_len: int = 26,
 ) -> None:
     """Render per-conversation token breakdown table."""
@@ -293,15 +459,20 @@ def render_conversations(
         return
 
     grand = sum_totals([r.totals for r in rows])
+    grand_cost = sum_costs([r.cost for r in rows])
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=True, pad_edge=False)
     table.add_column("ID", style="dim", no_wrap=True, footer="TOTAL")
     table.add_column("Date", style="dim", no_wrap=True, footer=f"{len(rows)} shown")
     table.add_column("Project", style="blue", no_wrap=True, max_width=14, overflow="ellipsis")
     table.add_column("Conversation", no_wrap=True, max_width=max_title_len, overflow="ellipsis")
-    _add_token_columns(table, include_total_input=False)
-
-    for idx, val in enumerate(_token_cells(grand, exact=exact, include_total_input=False)):
-        table.columns[4 + idx].footer = val
+    if cost_detail:
+        _add_cost_columns(table)
+        for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact)):
+            table.columns[4 + idx].footer = val
+    else:
+        _add_token_columns(table, include_total_input=False)
+        for idx, val in enumerate(_token_cells(grand, exact=exact, include_total_input=False, cost=grand_cost)):
+            table.columns[4 + idx].footer = val
 
     for r in rows:
         label = r.title
@@ -310,15 +481,15 @@ def render_conversations(
         elif r.is_subagent:
             label = f"[dim][sub][/dim] {label}"
         date_only = fmt_local_ts(r.last_seen_at, tz)[:10]
-        table.add_row(
-            r.conversation_id[:8],
-            date_only,
-            r.project_name,
-            label,
-            *_token_cells(r.totals, exact=exact, include_total_input=False),
+        cells = (
+            _cost_cells(r.totals, r.cost, exact=exact)
+            if cost_detail
+            else _token_cells(r.totals, exact=exact, include_total_input=False, cost=r.cost)
         )
+        table.add_row(r.conversation_id[:8], date_only, r.project_name, label, *cells)
 
     console.print(table)
+    _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_conversation_detail(
@@ -327,6 +498,7 @@ def render_conversation_detail(
     *,
     tz: tzinfo,
     exact: bool = False,
+    cost_detail: bool = False,
 ) -> None:
     """Render detailed inspection view for a single conversation."""
     t = detail.totals
@@ -359,17 +531,40 @@ def render_conversation_detail(
             f" out  ({t.calls:,} calls; {scope_note})",
         ),
     )
+    c = detail.cost
+    cost_line = Text.assemble(fmt_cost(c, prefix="~", bold=cost_detail))
+    if cost_detail and c.has_priced:
+        cost_line.append(
+            f"  ({fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · {fmt_usd(c.output_usd)} out)",
+            style="dim",
+        )
+    if c.unpriced_calls > 0:
+        cost_line.append(f"  ({c.unpriced_calls:,} unpriced call(s) excluded)", style="dim")
+    meta.add_row("Est. API cost", cost_line)
     console.print(Panel(meta, title="Conversation Detail", border_style="blue", expand=False))
 
     if detail.by_model:
-        render_models(console, list(detail.by_model), title="Models Used", exact=exact)
+        render_models(console, list(detail.by_model), title="Models Used", exact=exact, cost_detail=cost_detail)
     if detail.by_day:
-        render_days(console, list(detail.by_day), title="Daily Activity", exact=exact)
+        render_days(console, list(detail.by_day), title="Daily Activity", exact=exact, cost_detail=cost_detail)
     if detail.subagents:
-        render_conversations(console, list(detail.subagents), tz=tz, title="Subagents", exact=exact)
+        render_conversations(
+            console,
+            list(detail.subagents),
+            tz=tz,
+            title="Subagents",
+            exact=exact,
+            cost_detail=cost_detail,
+        )
 
 
-def render_info(console: Console, info: DbInfo, *, tz: tzinfo) -> None:
+def render_info(
+    console: Console,
+    info: DbInfo,
+    *,
+    tz: tzinfo,
+    pricing: PricingCatalog | None = None,
+) -> None:
     """Render database diagnostics and Stop hook status."""
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold")
@@ -381,4 +576,61 @@ def render_info(console: Console, info: DbInfo, *, tz: tzinfo) -> None:
     grid.add_row("Date span", f"{fmt_local_ts(info.earliest_at, tz)} → {fmt_local_ts(info.latest_at, tz)}")
     hook_status = Text("configured", style="green") if info.hook_configured else Text("not configured", style="yellow")
     grid.add_row("Stop hook", Text.assemble(hook_status, f" ({info.hooks_file})"))
+    if pricing is not None:
+        if pricing.fetched_source:
+            date_part = pricing.fetched_at[:10] if pricing.fetched_at else "unknown date"
+            label = f"{pricing.fetched_source} ({date_part}) · {len(pricing.rates)} models"
+        else:
+            label = f"bundled defaults ({len(pricing.rates)} models)"
+        if pricing.override_count:
+            label += f" · {pricing.override_count} override(s)"
+        grid.add_row("Pricing", label)
     console.print(Panel(grid, title="agy-tokens status", border_style="blue", expand=False))
+
+
+def render_pricing_table(
+    console: Console,
+    catalog: PricingCatalog,
+    *,
+    rates: Sequence[ModelRate],
+    db_models: Sequence[tuple[str, ModelRate | None]] = (),
+    title: str = "API Pricing Rates (USD per 1M tokens)",
+) -> None:
+    """Render active pricing rates and optional local DB model mapping."""
+    source_label = (
+        f"{catalog.fetched_source} ({catalog.fetched_at[:10]})"
+        if catalog.fetched_source and catalog.fetched_at
+        else (catalog.fetched_source or "bundled defaults")
+    )
+    subtitle = f"Source: {source_label} · {len(catalog.rates)} total models"
+    if catalog.override_count:
+        subtitle += f" · {catalog.override_count} override(s)"
+
+    table = Table(title=title, caption=subtitle, box=box.SIMPLE_HEAVY)
+    table.add_column("Model", style="yellow", no_wrap=True)
+    table.add_column("In $/1M", justify="right", style="cyan", no_wrap=True)
+    table.add_column("Cache $/1M", justify="right", style="green", no_wrap=True)
+    table.add_column("Out $/1M", justify="right", style="magenta", no_wrap=True)
+    table.add_column("Source", style="dim", no_wrap=True)
+    for r in rates:
+        table.add_row(
+            r.model_key,
+            fmt_rate_usd(r.input_per_1m),
+            fmt_rate_usd(r.cache_read_per_1m),
+            fmt_rate_usd(r.output_per_1m),
+            r.origin,
+        )
+    console.print(table)
+
+    if db_models:
+        map_table = Table(title="Local DB Model Mapping", box=box.SIMPLE_HEAVY)
+        map_table.add_column("DB Model", style="yellow", no_wrap=True)
+        map_table.add_column("Matched Key", no_wrap=True)
+        map_table.add_column("In / Cache / Out ($/1M)", justify="right", style="dim", no_wrap=True)
+        map_table.add_column("Source", style="dim", no_wrap=True)
+        for model_name, matched in db_models:
+            if matched is None:
+                map_table.add_row(model_name, Text("unpriced", style="red"), "—", "—")
+            else:
+                map_table.add_row(model_name, matched.model_key, fmt_rate_triple(matched), matched.origin)
+        console.print(map_table)

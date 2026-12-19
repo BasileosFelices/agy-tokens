@@ -79,18 +79,25 @@ Once enabled in Antigravity App:
 # Overview dashboard
 agy-tokens summary
 agy-tokens summary --days 7
+agy-tokens summary --costs          # detailed input/cache/output API cost breakdown
 
 # Breakdowns
 agy-tokens days --days 14
 agy-tokens days --all
 agy-tokens days --by-model --days 7
 agy-tokens models
+agy-tokens models --costs
 agy-tokens projects
 agy-tokens conversations --limit 25
 agy-tokens conversations --project jpz --no-rollup
 
 # Single conversation detail (full UUID or prefix)
 agy-tokens show 04a6eb19
+
+# API pricing rates (bundled defaults, optional on-demand fetch + local overrides)
+agy-tokens pricing show
+agy-tokens pricing show --all
+agy-tokens pricing update --source openrouter   # or --source litellm
 
 # Exact comma-separated numbers & machine-readable exports
 agy-tokens days --exact
@@ -106,6 +113,7 @@ agy-tokens info
 ## Configuration (Environment Variables)
 
 - `AGY_TOKENS_DB` — Override SQLite database path (default: `~/.local/share/agy-tokens/usage.db`).
+- `AGY_TOKENS_PRICING` — Override local API pricing cache & overrides JSON path (default: `~/.local/share/agy-tokens/pricing.json`). User-defined entries under the `"overrides"` object in that file always take precedence over bundled and fetched rates and are preserved across `agy-tokens pricing update`.
 - `AGY_TOKENS_TZ` — Override IANA timezone for calendar day grouping (default: system local timezone).
 - `AGY_BRAIN_DIRS` — Colon-separated list of Antigravity brain directories to scan during `sync`.
 - `AGY_PROJECTS_DIR` — Override Antigravity projects config directory (default: `~/.gemini/config/projects`).
