@@ -1,5 +1,6 @@
 """MCP App stdio server exposing Antigravity token usage dashboards with zero LLM cost."""
 
+import html
 import os
 import sqlite3
 from datetime import timedelta
@@ -18,6 +19,7 @@ from agy_tokens.queries import (
     QueryFilter,
     QuotaOverview,
     SortOrder,
+    effective_project_name_expr,
     query_by_conversation,
     query_by_day,
     query_by_model,
@@ -64,7 +66,7 @@ def _load_ui_html() -> str:
         return (
             "<!doctype html><html><body style='font-family:system-ui;padding:16px'>"
             "<h3>agy-tokens UI bundle missing</h3>"
-            f"<p>Expected bundled HTML at <code>{target}</code>. "
+            f"<p>Expected bundled HTML at <code>{html.escape(str(target))}</code>. "
             "Run <code>npm run build</code> inside <code>ui/</code>.</p>"
             "</body></html>"
         )
@@ -83,7 +85,11 @@ def _build_spotlight(
     if not recent:
         return None
     latest = recent[0]
-    project_rows = query_by_project(conn, QueryFilter(tz=flt.tz, project=latest.project_name), pricing=pricing)
+    project_rows = query_by_project(
+        conn,
+        QueryFilter(tz=flt.tz, project=latest.project_name, exact_match=True),
+        pricing=pricing,
+    )
     matched_project = next((p for p in project_rows if p.project_name == latest.project_name), None)
 
     return {
@@ -112,15 +118,16 @@ def _build_spotlight(
 
 
 def _list_filter_choices(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
+    pname_expr = effective_project_name_expr("c", "p")
     project_names = [
         str(row["project_name"])
         for row in conn.execute(
-            """
-            SELECT DISTINCT COALESCE(p.name, c.project_name, '(unknown)') AS project_name
+            f"""
+            SELECT DISTINCT {pname_expr} AS project_name
             FROM conversations c
             LEFT JOIN projects p ON p.project_id = c.project_id
             ORDER BY LOWER(project_name)
-            """,
+            """,  # noqa: S608
         )
         if row["project_name"]
     ]
@@ -273,10 +280,11 @@ def build_dashboard_payload(
         if not q_res.ok:
             quota_refresh_warning = q_res.warning
 
+    pricing_path = resolve_pricing_path(config)
     pricing_update: PricingUpdateReport | None = None
     if refresh_pricing:
-        pricing_update = update_pricing_cache(resolve_pricing_path(config), source="openrouter")
-    pricing = load_pricing_catalog(config.pricing_path)
+        pricing_update = update_pricing_cache(pricing_path, source="openrouter")
+    pricing = load_pricing_catalog(pricing_path)
 
     tz = resolve_timezone(config.timezone_name)
     since_date = None
@@ -288,6 +296,7 @@ def build_dashboard_payload(
         since=since_date,
         project=project.strip() if project and project.strip() else None,
         model=model.strip() if model and model.strip() else None,
+        exact_match=True,
     )
 
     conn = open_db(config.db_path, readonly=True)

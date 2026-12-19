@@ -67,6 +67,7 @@ class QueryFilter:
     until: date | None = None
     project: str | None = None
     model: str | None = None
+    exact_match: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +242,12 @@ def _effective_project_id_expr(conv_alias: str = "c") -> str:
     return f"COALESCE({conv_alias}.project_id, '{UNKNOWN_PROJECT_ID}')"
 
 
-def _effective_project_name_expr(conv_alias: str = "c", proj_alias: str = "p") -> str:
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+
+def effective_project_name_expr(conv_alias: str = "c", proj_alias: str = "p") -> str:
+    """Return SQL expression resolving a conversation's effective display project name."""
     return (
         f"COALESCE({proj_alias}.name, {conv_alias}.project_name, "
         f"CASE WHEN {conv_alias}.project_id = '{NO_PROJECT_ID}' THEN '{NO_PROJECT_NAME}' "
@@ -261,14 +267,23 @@ def _build_where(flt: QueryFilter) -> tuple[str, list[object]]:
         clauses.append("i.created_at < ?")
         params.append(end_utc)
     if flt.model and flt.model.strip():
-        clauses.append("LOWER(i.model) LIKE ?")
-        params.append(f"%{flt.model.strip().lower()}%")
+        needle = flt.model.strip().lower()
+        if flt.exact_match:
+            clauses.append("LOWER(i.model) = ?")
+            params.append(needle)
+        else:
+            clauses.append(r"LOWER(i.model) LIKE ? ESCAPE '\'")
+            params.append(f"%{_escape_like(needle)}%")
     if flt.project and flt.project.strip():
         needle = flt.project.strip().lower()
-        pname_expr = _effective_project_name_expr("c", "p")
+        pname_expr = effective_project_name_expr("c", "p")
         pid_expr = _effective_project_id_expr("c")
-        clauses.append(f"(LOWER({pid_expr}) = ? OR LOWER({pname_expr}) LIKE ?)")
-        params.extend([needle, f"%{needle}%"])
+        if flt.exact_match:
+            clauses.append(f"(LOWER({pid_expr}) = ? OR LOWER({pname_expr}) = ?)")
+            params.extend([needle, needle])
+        else:
+            clauses.append(rf"(LOWER({pid_expr}) = ? OR LOWER({pname_expr}) LIKE ? ESCAPE '\')")
+            params.extend([needle, f"%{_escape_like(needle)}%"])
 
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     return where_sql, params
@@ -424,7 +439,7 @@ def query_by_project(
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
     pid_expr = _effective_project_id_expr("c")
-    pname_expr = _effective_project_name_expr("c", "p")
+    pname_expr = effective_project_name_expr("c", "p")
     sql = f"""
         SELECT {pid_expr} AS project_id,
                {pname_expr} AS project_name,
@@ -546,7 +561,7 @@ def query_by_conversation(
             {limit_sql}
         """  # noqa: S608
     else:
-        pname_expr = _effective_project_name_expr("c", "p")
+        pname_expr = effective_project_name_expr("c", "p")
         sql = f"""
             SELECT c.conversation_id AS conv_id,
                    c.root_conversation_id AS root_id,
@@ -775,11 +790,11 @@ def query_conversation_detail(
                c.source_app, c.first_seen_at, c.last_seen_at
         FROM conversations c
         LEFT JOIN projects p ON p.project_id = c.project_id
-        WHERE c.conversation_id = ? OR c.conversation_id LIKE ?
+        WHERE c.conversation_id = ? OR c.conversation_id LIKE ? ESCAPE '\\'
         ORDER BY c.last_seen_at DESC
         LIMIT 10
         """,
-        (UNKNOWN_PROJECT_ID, NO_PROJECT_ID, NO_PROJECT_NAME, UNKNOWN_PROJECT_NAME, needle, f"{needle}%"),
+        (UNKNOWN_PROJECT_ID, NO_PROJECT_ID, NO_PROJECT_NAME, UNKNOWN_PROJECT_NAME, needle, f"{_escape_like(needle)}%"),
     ).fetchall()
 
     exact = [m for m in matches if m["conversation_id"] == needle]
@@ -1142,7 +1157,7 @@ def _aggregate_cycle_usage(
     unattributed = 0
     for inv in rows:
         ts = str(inv["created_at"])
-        if ts < window_start or ts > reset_time:
+        if ts < window_start or ts >= reset_time:
             continue
         model = str(inv["model"])
         inv_group = classify_model_quota_group(model)
@@ -1235,7 +1250,7 @@ def query_quota_cycles(
         """
         SELECT created_at, model, uncached_input_tokens, cache_read_tokens, output_tokens
         FROM invocations
-        WHERE created_at >= ? AND created_at <= ?
+        WHERE created_at >= ? AND created_at < ?
         ORDER BY created_at ASC
         """,
         (min_start, max_reset),

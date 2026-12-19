@@ -9,6 +9,7 @@ from typing import Literal
 
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -336,7 +337,7 @@ def render_days(
     for r in rows:
         lead: list[str | Text] = [r.day, r.weekday]
         if by_model:
-            lead.append(r.model or "unknown")
+            lead.append(escape(r.model or "unknown"))
         cells = (
             _cost_cells(r.totals, r.cost, exact=exact)
             if cost_detail
@@ -388,7 +389,7 @@ def render_models(
             if cost_detail
             else _token_cells(r.totals, exact=exact, cost=r.cost)
         )
-        table.add_row(r.model, f"{share:4.1f}%", *cells)
+        table.add_row(escape(r.model), f"{share:4.1f}%", *cells)
 
     console.print(table)
     if show_footer:
@@ -438,7 +439,7 @@ def render_projects(
             if cost_detail
             else _token_cells(r.totals, exact=exact, cost=r.cost)
         )
-        table.add_row(r.project_name, conv_label, *cells)
+        table.add_row(escape(r.project_name), conv_label, *cells)
 
     console.print(table)
     if show_footer:
@@ -477,18 +478,19 @@ def render_conversations(
             table.columns[4 + idx].footer = val
 
     for r in rows:
-        label = r.title
         if r.subagent_count > 0:
-            label = f"{label} [dim](+{r.subagent_count})[/dim]"
+            label = Text.assemble(r.title, (f" (+{r.subagent_count})", "dim"))
         elif r.is_subagent:
-            label = f"[dim][sub][/dim] {label}"
+            label = Text.assemble(("[sub] ", "dim"), r.title)
+        else:
+            label = Text(r.title)
         date_only = fmt_local_ts(r.last_seen_at, tz)[:10]
         cells = (
             _cost_cells(r.totals, r.cost, exact=exact)
             if cost_detail
             else _token_cells(r.totals, exact=exact, include_total_input=False, cost=r.cost)
         )
-        table.add_row(r.conversation_id[:8], date_only, r.project_name, label, *cells)
+        table.add_row(r.conversation_id[:8], date_only, escape(r.project_name), label, *cells)
 
     console.print(table)
     _print_partial_cost_footnote(console, [r.cost for r in rows])
@@ -507,11 +509,11 @@ def render_conversation_detail(
     meta = Table.grid(padding=(0, 2))
     meta.add_column(style="bold")
     meta.add_column()
-    meta.add_row("Conversation", f"{detail.conversation_id}  ({detail.source_app})")
+    meta.add_row("Conversation", Text(f"{detail.conversation_id}  ({detail.source_app})"))
     if detail.is_subagent:
-        meta.add_row("Root", detail.root_conversation_id)
-    meta.add_row("Title", detail.title)
-    meta.add_row("Project", f"{detail.project_name} [dim]({detail.project_id})[/dim]")
+        meta.add_row("Root", Text(detail.root_conversation_id))
+    meta.add_row("Title", Text(detail.title))
+    meta.add_row("Project", Text.assemble(detail.project_name, (f" ({detail.project_id})", "dim")))
     meta.add_row("Active", f"{fmt_local_ts(detail.first_seen_at, tz)} → {fmt_local_ts(detail.last_seen_at, tz)}")
     scope_note = (
         f"includes {len(detail.subagents)} subagent(s)"
@@ -571,7 +573,10 @@ def render_info(
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold")
     grid.add_column()
-    grid.add_row("Database", f"{info.db_path} ({fmt_bytes(info.db_size_bytes) if info.db_exists else 'not created'})")
+    grid.add_row(
+        "Database",
+        Text(f"{info.db_path} ({fmt_bytes(info.db_size_bytes) if info.db_exists else 'not created'})"),
+    )
     grid.add_row("Invocations", f"{info.invocations:,}")
     grid.add_row("Conversations", f"{info.root_conversations:,} root + {info.subagents:,} subagents")
     grid.add_row("Projects", f"{info.projects:,}")
@@ -680,7 +685,7 @@ def _build_live_quota_panel(overview: QuotaOverview, *, tz: tzinfo, now_dt: date
             else:
                 reset_str = "—"
                 countdown = "ready · untouched"
-            live_grid.add_row(b.group_name, win_tag, _fmt_quota_bar(b.remaining_fraction), reset_str, countdown)
+            live_grid.add_row(escape(b.group_name), win_tag, _fmt_quota_bar(b.remaining_fraction), reset_str, countdown)
     else:
         live_grid.add_row(Text("No live quota data cached yet.", style="dim"), "", "", "", "")
 
@@ -725,7 +730,7 @@ def _build_quota_cycles_table(
         unattributed_total += row.unattributed_calls
         left_pct = row.last_remaining_fraction * 100.0
         pct_style = "green" if left_pct >= _QUOTA_MID_PCT else ("yellow" if left_pct >= _QUOTA_LOW_PCT else "red")
-        cells: list[str | Text] = [row.group_name]
+        cells: list[str | Text] = [escape(row.group_name)]
         if window_label == "All":
             cells.append("Weekly" if row.window_type == "weekly" else row.window_type)
         cells.extend(
@@ -800,7 +805,7 @@ def render_pricing_table(
     table.add_column("Source", style="dim", no_wrap=True)
     for r in rates:
         table.add_row(
-            r.model_key,
+            escape(r.model_key),
             fmt_rate_usd(r.input_per_1m),
             fmt_rate_usd(r.cache_read_per_1m),
             fmt_rate_usd(r.output_per_1m),
@@ -816,7 +821,9 @@ def render_pricing_table(
         map_table.add_column("Source", style="dim", no_wrap=True)
         for model_name, matched in db_models:
             if matched is None:
-                map_table.add_row(model_name, Text("unpriced", style="red"), "—", "—")
+                map_table.add_row(escape(model_name), Text("unpriced", style="red"), "—", "—")
             else:
-                map_table.add_row(model_name, matched.model_key, fmt_rate_triple(matched), matched.origin)
+                map_table.add_row(
+                    escape(model_name), escape(matched.model_key), fmt_rate_triple(matched), matched.origin
+                )
         console.print(map_table)

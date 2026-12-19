@@ -4,6 +4,7 @@ import json
 import os
 import re
 import ssl
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -561,11 +562,22 @@ def update_pricing_cache(
     }
 
     pricing_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = pricing_path.with_name(f"{pricing_path.name}.tmp")
+    tmp_path: Path | None = None
     try:
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=pricing_path.parent,
+            prefix=f".{pricing_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2) + "\n")
         tmp_path.replace(pricing_path)
     except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         raise PricingError(f"Failed to write pricing cache to {pricing_path}: {exc}") from exc
 
     return PricingUpdateReport(

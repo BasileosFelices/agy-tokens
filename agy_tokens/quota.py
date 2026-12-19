@@ -205,6 +205,7 @@ def fetch_live_quota(*, agy_bin: str | None = None, timeout_seconds: float = 10.
     try:
         proc = subprocess.run(  # noqa: S603
             [binary, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",

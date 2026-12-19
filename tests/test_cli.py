@@ -190,3 +190,66 @@ def test_cli_quota_formats_and_failure_warning(tmp_path: Path, monkeypatch: pyte
     assert res_warn.exit_code == 0
     assert "auth expired" in res_warn.stdout
     assert "Gemini Models" in res_warn.stdout
+
+
+def test_cli_escapes_rich_markup_in_titles_and_filters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_tokens.db import ConversationUpsert, open_db, upsert_conversation, upsert_invocations, write_transaction  # noqa: PLC0415
+    from agy_tokens.transcript import InvocationRecord  # noqa: PLC0415
+
+    db_path = _seed_env(tmp_path, monkeypatch)
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="ffff1111-1111-1111-1111-111111111111",
+                    project_id="p-markup",
+                    project_name="app[0]",
+                    title="Fix dict[str, int] [/dim]",
+                ),
+            )
+            upsert_invocations(
+                conn,
+                [
+                    InvocationRecord(
+                        "ffff1111-1111-1111-1111-111111111111",
+                        1,
+                        "2026-12-19T10:00:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        100,
+                        0,
+                        10,
+                    ),
+                ],
+            )
+    finally:
+        conn.close()
+
+    res_convs = runner.invoke(app, ["conversations", "--project", "app[0]"], env={"COLUMNS": "160"})
+    assert res_convs.exit_code == 0
+    assert "dict[str, int]" in res_convs.stdout
+    assert "app[0]" in res_convs.stdout
+
+    res_show = runner.invoke(app, ["show", "ffff1111"], env={"COLUMNS": "160"})
+    assert res_show.exit_code == 0
+    assert "Fix dict[str, int] [/dim]" in res_show.stdout
+
+    # SQL wildcard characters in --project must not match unrelated rows.
+    res_wild = runner.invoke(app, ["conversations", "--project", "%", "--format", "json"])
+    assert res_wild.exit_code == 0
+    assert json.loads(res_wild.stdout) == []
+
+
+def test_cli_hook_help_does_not_hit_fast_path(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agy_tokens import cli as cli_mod  # noqa: PLC0415
+
+    monkeypatch.setattr("sys.argv", ["agy-tokens", "hook", "--help"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli_mod.main()
+    assert exc_info.value.code == 0
+    captured = capsys.readouterr()
+    assert "Stop hook JSON payload" in captured.out

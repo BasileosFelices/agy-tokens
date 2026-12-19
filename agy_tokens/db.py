@@ -326,7 +326,7 @@ def upsert_conversation(conn: sqlite3.Connection, meta: ConversationUpsert) -> N
     ex_prio = _project_priority(existing_pid, authoritative=False)
     if meta.project_id is not None and in_prio >= ex_prio:
         project_id = meta.project_id
-        project_name = meta.project_name or existing_pname
+        project_name = meta.project_name if meta.project_id != existing_pid else (meta.project_name or existing_pname)
     else:
         project_id = existing_pid
         project_name = existing_pname
@@ -478,7 +478,7 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
 
 
 def inherit_subagent_projects(conn: sqlite3.Connection) -> None:
-    """Propagate root conversation's project onto subagents that lack a concrete project."""
+    """Propagate root conversation's project onto subagents lacking a real project."""
     conn.execute(
         """
         UPDATE conversations
@@ -492,12 +492,16 @@ def inherit_subagent_projects(conn: sqlite3.Connection) -> None:
                 WHERE r.conversation_id = conversations.root_conversation_id
             )
         WHERE root_conversation_id != conversation_id
-          AND (project_id IS NULL OR project_id = ?)
           AND EXISTS (
               SELECT 1 FROM conversations r
               WHERE r.conversation_id = conversations.root_conversation_id
                 AND r.project_id IS NOT NULL
                 AND r.project_id != ?
+                AND (
+                    conversations.project_id IS NULL
+                    OR conversations.project_id = ?
+                    OR (conversations.project_id LIKE 'workspace:%' AND r.project_id NOT LIKE 'workspace:%')
+                )
           )
         """,
         (NO_PROJECT_ID, NO_PROJECT_ID),

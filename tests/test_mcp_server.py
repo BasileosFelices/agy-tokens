@@ -188,3 +188,37 @@ def test_mcp_quota_payload_burndown_and_nonfatal_warning(tmp_path: Path, monkeyp
     assert wq["refresh_warning"] == "cli offline"
     assert wq["poll_status"]["last_error"] == "cli offline"
     assert wq["poll_status"]["consecutive_failures"] == 1
+
+
+def test_mcp_exact_filters_and_no_project_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_tokens.db import ConversationUpsert, open_db, upsert_conversation, upsert_invocations, write_transaction  # noqa: PLC0415
+    from agy_tokens.transcript import InvocationRecord  # noqa: PLC0415
+
+    _seed_mcp_env(tmp_path, monkeypatch)
+    db_path = tmp_path / "usage.db"
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            for cid, pid, pname, model in (
+                ("c-app", "p-app", "app", "gemini-3-5-flash"),
+                ("c-app-web", "p-app-web", "app-web", "gemini-3-5-flash-lite"),
+                ("c-none", "outside-of-project", None, "gemini-4-neon-high"),
+            ):
+                upsert_conversation(conn, ConversationUpsert(conversation_id=cid, project_id=pid, project_name=pname))
+                upsert_invocations(
+                    conn,
+                    [InvocationRecord(cid, 1, "2026-12-19T14:00:00Z", "PLANNER_RESPONSE", model, 100, 0, 10)],
+                )
+    finally:
+        conn.close()
+
+    proj_res = query_usage(days=0, project="app", sync_first=False)
+    assert not proj_res.is_error
+    assert proj_res.structured_content is not None
+    assert [p["project_name"] for p in proj_res.structured_content["projects"]] == ["app"]
+    assert "(no project)" in proj_res.structured_content["available_projects"]
+
+    model_res = query_usage(days=0, model="gemini-3-5-flash", sync_first=False)
+    assert not model_res.is_error
+    assert model_res.structured_content is not None
+    assert [m["model"] for m in model_res.structured_content["models"]] == ["gemini-3-5-flash"]

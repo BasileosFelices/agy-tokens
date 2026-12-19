@@ -207,6 +207,10 @@ type ActiveTab = 'conversations' | 'projects' | 'models' | 'days' | 'quota';
 
 const QUOTA_STALE_MS = 5 * 60 * 1000;
 
+let dashboardReqSeq = 0;
+let detailReqSeq = 0;
+let quotaReqSeq = 0;
+
 const state: {
   dashboard: DashboardPayload | null;
   detail: ConversationDetailPayload | null;
@@ -426,6 +430,8 @@ function maybeAutoRefreshQuota(q?: QuotaOverviewPayload): void {
 
 async function fetchQuotaRefresh(): Promise<void> {
   if (state.quotaBusy) return;
+  const seq = ++dashboardReqSeq;
+  const qSeq = ++quotaReqSeq;
   state.quotaBusy = true;
   render();
   try {
@@ -444,17 +450,25 @@ async function fetchQuotaRefresh(): Promise<void> {
     });
     if (!res.isError && res.structuredContent) {
       const dash = res.structuredContent as unknown as DashboardPayload;
-      state.dashboard = dash;
+      if (seq === dashboardReqSeq) {
+        state.dashboard = dash;
+      } else if (state.dashboard && dash.quota) {
+        state.dashboard.quota = dash.quota;
+      }
       cacheQuotaBurndown(dash.quota);
-    } else if (res.isError) {
+    } else if (res.isError && qSeq === quotaReqSeq) {
       const msg = res.content?.find((c) => c.type === 'text')?.text ?? 'Quota refresh failed.';
       state.error = msg;
     }
   } catch (err) {
-    state.error = err instanceof Error ? err.message : String(err);
+    if (qSeq === quotaReqSeq) {
+      state.error = err instanceof Error ? err.message : String(err);
+    }
   } finally {
-    state.quotaBusy = false;
-    render();
+    if (qSeq === quotaReqSeq) {
+      state.quotaBusy = false;
+      render();
+    }
   }
 }
 
@@ -494,6 +508,8 @@ function fmtCountdownForReset(resetTime: string | null): string {
 }
 
 async function fetchDashboard(syncFirst = false, refreshPricing = false, refreshQuota = false): Promise<void> {
+  const seq = ++dashboardReqSeq;
+  const qSeq = refreshQuota ? ++quotaReqSeq : quotaReqSeq;
   state.busy = true;
   if (refreshPricing) state.pricingBusy = true;
   if (refreshQuota) state.quotaBusy = true;
@@ -514,6 +530,7 @@ async function fetchDashboard(syncFirst = false, refreshPricing = false, refresh
         refresh_quota: refreshQuota,
       },
     });
+    if (seq !== dashboardReqSeq) return;
     if (res.isError) {
       const msg = res.content?.find((c) => c.type === 'text')?.text ?? 'Query failed.';
       state.error = msg;
@@ -524,16 +541,24 @@ async function fetchDashboard(syncFirst = false, refreshPricing = false, refresh
       cacheQuotaBurndown(state.dashboard.quota);
     }
   } catch (err) {
+    if (seq !== dashboardReqSeq) return;
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
-    state.busy = false;
-    state.pricingBusy = false;
-    state.quotaBusy = false;
-    render();
+    if (seq === dashboardReqSeq) {
+      state.busy = false;
+      state.pricingBusy = false;
+    }
+    if (refreshQuota && qSeq === quotaReqSeq) {
+      state.quotaBusy = false;
+    }
+    if (seq === dashboardReqSeq || (refreshQuota && qSeq === quotaReqSeq)) {
+      render();
+    }
   }
 }
 
 async function fetchConversationDetail(convId: string): Promise<void> {
+  const seq = ++detailReqSeq;
   state.busy = true;
   state.error = null;
   render();
@@ -546,6 +571,7 @@ async function fetchConversationDetail(convId: string): Promise<void> {
         rollup: state.rollup,
       },
     });
+    if (seq !== detailReqSeq) return;
     if (res.isError) {
       const msg = res.content?.find((c) => c.type === 'text')?.text ?? 'Failed to load conversation.';
       state.error = msg;
@@ -553,10 +579,13 @@ async function fetchConversationDetail(convId: string): Promise<void> {
       state.detail = res.structuredContent as unknown as ConversationDetailPayload;
     }
   } catch (err) {
+    if (seq !== detailReqSeq) return;
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
-    state.busy = false;
-    render();
+    if (seq === detailReqSeq) {
+      state.busy = false;
+      render();
+    }
   }
 }
 
@@ -839,6 +868,13 @@ function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndown
   const statusTag = cycle.status === 'active' || cycle.status === 'active_exhausted' ? 'Active cycle' : `Ended ${fmtShortDate(cycle.reset_time)}`;
   const defaultReadout = `${fmtShortDate(lastPt.sampled_at)} · ${(lastPt.frac * 100).toFixed(1)}% left · ${((1 - lastPt.frac) * 100).toFixed(1)}% used`;
 
+  const windowAxisLabel =
+    cycle.window_type === '5h'
+      ? '5-hour window'
+      : cycle.window_type === 'weekly'
+        ? '7-day window'
+        : `${cycle.window_type} window`;
+
   return `<section class="burndown-section">
     <div class="chart-header">
       <div class="chart-title-group">
@@ -850,7 +886,7 @@ function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndown
         <span class="legend-item"><span class="bd-swatch-pace"></span>Even pace</span>
       </div>
     </div>
-    <svg class="burndown-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Weekly quota burndown chart">
+    <svg class="burndown-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Quota burndown chart">
       ${gridLines}
       <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT + plotH}" class="bd-pace" />
       ${areaPath ? `<path d="${areaPath}" class="bd-area" />` : ''}
@@ -858,7 +894,7 @@ function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndown
       ${showNow ? `<line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" class="bd-now" /><text x="${nowX.toFixed(1)}" y="${padT + 9}" text-anchor="${nowX > W - 50 ? 'end' : 'start'}" dx="${nowX > W - 50 ? -3 : 3}" class="bd-now-label">Now</text>` : ''}
       ${dotCircles}
       <text x="${padL}" y="${H - 6}" text-anchor="start" class="bd-label">${esc(fmtShortDate(cycle.window_start).slice(5, 10))}</text>
-      <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" class="bd-label">7-day window</text>
+      <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" class="bd-label">${esc(windowAxisLabel)}</text>
       <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="bd-label">${esc(fmtShortDate(cycle.reset_time).slice(5, 10))}</text>
     </svg>
     <div class="chart-readout" id="bd-readout">${esc(defaultReadout)}</div>
@@ -1318,7 +1354,9 @@ function render(): void {
 
 function bindDetailEvents(): void {
   document.getElementById('btn-back')?.addEventListener('click', () => {
+    detailReqSeq += 1;
     state.detail = null;
+    state.busy = false;
     render();
   });
   document.getElementById('btn-costs')?.addEventListener('click', () => {
@@ -1521,7 +1559,10 @@ app.ontoolresult = (result) => {
     const sc = result.structuredContent as Record<string, unknown>;
     if (sc.view === 'conversation') {
       state.detail = sc as unknown as ConversationDetailPayload;
-    } else {
+    } else if (sc.view === 'quota_burndown') {
+      const bd = sc as unknown as QuotaBurndownPayload;
+      state.burndownCache[cycleCacheKey(bd.bucket_id, bd.reset_time)] = bd;
+    } else if (sc.view === 'dashboard') {
       const dash = sc as unknown as DashboardPayload;
       state.dashboard = dash;
       state.detail = null;

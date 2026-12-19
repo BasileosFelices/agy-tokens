@@ -9,6 +9,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from agy_tokens import __version__
 from agy_tokens.config import AppConfig, load_config, resolve_pricing_path
@@ -138,10 +139,10 @@ def _run_guarded(fn: Callable[[], None]) -> None:
     try:
         fn()
     except DomainError as exc:
-        _stderr_console.print(f"[red]Error:[/red] {exc.detail}")
+        _stderr_console.print(f"[red]Error:[/red] {escape(exc.detail)}")
         raise typer.Exit(code=1) from None
     except sqlite3.Error as exc:
-        _stderr_console.print(f"[red]Database error:[/red] {exc}")
+        _stderr_console.print(f"[red]Database error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from None
 
 
@@ -154,9 +155,9 @@ def _filter_subtitle(flt: QueryFilter) -> str:
     elif flt.until:
         parts.append(f"until {flt.until}")
     if flt.project:
-        parts.append(f"project~{flt.project}")
+        parts.append(f"project~{escape(flt.project)}")
     if flt.model:
-        parts.append(f"model~{flt.model}")
+        parts.append(f"model~{escape(flt.model)}")
     return f" ({', '.join(parts)})" if parts else ""
 
 
@@ -781,7 +782,7 @@ def sync(
                 f"[bold]+{report.invocations_inserted:,}[/bold] new, "
                 f"{report.invocations_updated:,} updated invocations "
                 f"(API metadata: {report.api_enriched}, bad lines: {report.bad_lines}) "
-                f"in [dim]{cfg.db_path}[/dim]",
+                f"in [dim]{escape(str(cfg.db_path))}[/dim]",
             )
         if not no_quota:
             q_res = refresh_quota(cfg)
@@ -791,7 +792,7 @@ def sync(
                     f"({q_res.snapshots_inserted} new snapshot(s))",
                 )
             elif not q_res.ok and not quiet:
-                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh skipped: {q_res.warning}")
+                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh skipped: {escape(q_res.warning or '')}")
 
     _run_guarded(_exec)
 
@@ -858,7 +859,7 @@ def quota(
             q_res = refresh_quota(cfg)
             if not q_res.ok:
                 refresh_warning = q_res.warning
-                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh failed: {q_res.warning}")
+                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh failed: {escape(q_res.warning or '')}")
 
         if not cfg.db_path.is_file():
             raise ValidationError(
@@ -1145,7 +1146,7 @@ def pricing_update(
         _stderr_console.print(
             f"[green]Updated pricing[/green] from [bold]{report.source}[/bold]: "
             f"{report.rates_fetched} rates ({report.rates_changed} changed, "
-            f"{report.overrides_preserved} override(s) preserved) → [dim]{report.pricing_path}[/dim]",
+            f"{report.overrides_preserved} override(s) preserved) → [dim]{escape(str(report.pricing_path))}[/dim]",
         )
 
     _run_guarded(_exec)
@@ -1161,7 +1162,7 @@ def hook() -> None:
 
 def main() -> None:
     """CLI entrypoint with fast-path dispatch for `agy-tokens hook`."""
-    if sys.argv[1:2] == ["hook"]:
+    if sys.argv[1:2] == ["hook"] and not (set(sys.argv[2:]) & {"-h", "--help"}):
         from agy_tokens.hook import main as hook_main  # noqa: PLC0415
 
         hook_main()

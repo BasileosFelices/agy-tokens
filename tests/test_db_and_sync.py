@@ -254,3 +254,63 @@ def test_open_db_readonly_handles_spaces_hash_and_relative_paths(
         assert reader.execute("SELECT COUNT(*) FROM conversations").fetchone()[0] == 0
     finally:
         reader.close()
+
+
+def test_inherit_subagent_projects_upgrades_workspace_fallback(tmp_path: Path) -> None:
+    from agy_tokens.db import inherit_subagent_projects  # noqa: PLC0415
+
+    conn = open_db(tmp_path / "usage.db")
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="root-1",
+                    root_conversation_id="root-1",
+                    project_id="proj-real",
+                    project_name="Real Project",
+                    project_is_authoritative=True,
+                ),
+            )
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="sub-ws",
+                    root_conversation_id="root-1",
+                    parent_conversation_id="root-1",
+                    project_id="workspace:/tmp/demo",
+                    project_name="demo",
+                ),
+            )
+            inherit_subagent_projects(conn)
+        row = conn.execute(
+            "SELECT project_id, project_name FROM conversations WHERE conversation_id = 'sub-ws'",
+        ).fetchone()
+        assert (row["project_id"], row["project_name"]) == ("proj-real", "Real Project")
+    finally:
+        conn.close()
+
+
+def test_upsert_conversation_does_not_keep_stale_project_name_on_id_change(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "usage.db")
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(conversation_id="conv-x", project_id="proj-a", project_name="Alpha"),
+            )
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="conv-x",
+                    project_id="proj-b",
+                    project_name=None,
+                    project_is_authoritative=True,
+                ),
+            )
+        row = conn.execute(
+            "SELECT project_id, project_name FROM conversations WHERE conversation_id = 'conv-x'",
+        ).fetchone()
+        assert (row["project_id"], row["project_name"]) == ("proj-b", None)
+    finally:
+        conn.close()

@@ -360,8 +360,49 @@ def test_fetch_live_quota_uses_utf8_encoding(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(subprocess, "run", _fake_run)
     samples = fetch_live_quota()
     assert len(samples) == 4
+    assert captured["stdin"] is subprocess.DEVNULL
     assert captured["encoding"] == "utf-8"
     assert captured["errors"] == "replace"
+
+
+def test_quota_cycle_window_is_half_open(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    pricing = PricingCatalog.bundled()
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(conn, ConversationUpsert(conversation_id="c1"))
+            upsert_invocations(
+                conn,
+                [
+                    # Exactly on reset boundary of cycle 1 == window_start of cycle 2.
+                    InvocationRecord(
+                        "c1", 1, "2026-12-20T12:00:00Z", "PLANNER", "gemini-4-neon-high", 100_000, 0, 10_000
+                    ),
+                ],
+            )
+            record_quota_poll_success(
+                conn,
+                [
+                    QuotaBucketSample(
+                        "gemini-weekly", "Gemini Models", "Weekly", "weekly", None, 0.5, "2026-12-20T12:00:00Z"
+                    ),
+                    QuotaBucketSample(
+                        "gemini-weekly", "Gemini Models", "Weekly", "weekly", None, 0.9, "2026-12-27T12:00:00Z"
+                    ),
+                ],
+                sampled_at="2026-12-21T12:00:00Z",
+            )
+        cycles = {
+            c.reset_time: c
+            for c in query_quota_cycles(
+                conn, pricing=pricing, window_type="weekly", now_utc=datetime(2026, 12, 21, 13, 0, 0, tzinfo=UTC)
+            )
+        }
+        assert cycles["2026-12-20T12:00:00Z"].totals.calls == 0
+        assert cycles["2026-12-27T12:00:00Z"].totals.calls == 1
+    finally:
+        conn.close()
 
 
 def test_detached_spawn_flags_posix_and_windows(monkeypatch: pytest.MonkeyPatch) -> None:
