@@ -9,7 +9,13 @@ from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 from typing import Literal
 
-from agy_tokens.db import QUOTA_EXHAUSTED_EPS, QuotaPollStatus, load_quota_poll_status
+from agy_tokens.db import (
+    QUOTA_EXHAUSTED_EPS,
+    QuotaPollStatus,
+    RemoteSyncStatus,
+    load_quota_poll_status,
+    load_remote_sync_status,
+)
 from agy_tokens.exceptions import NotFoundError, ValidationError
 from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.projects import NO_PROJECT_ID, NO_PROJECT_NAME
@@ -177,6 +183,7 @@ class DbInfo:
     quota_cycles: int = 0
     quota_snapshots: int = 0
     quota_poll_status: QuotaPollStatus = field(default_factory=QuotaPollStatus)
+    remote_sync_status: RemoteSyncStatus = field(default_factory=RemoteSyncStatus)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1088,6 +1095,7 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
     if _table_exists(conn, "quota_snapshots"):
         quota_snapshots = int(conn.execute("SELECT COUNT(*) AS cnt FROM quota_snapshots").fetchone()["cnt"])
     quota_poll_status = load_quota_poll_status(conn)
+    remote_sync_status = load_remote_sync_status(conn) if _table_exists(conn, "schema_meta") else RemoteSyncStatus()
 
     return DbInfo(
         db_path=db_path,
@@ -1105,6 +1113,7 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
         quota_cycles=quota_cycles,
         quota_snapshots=quota_snapshots,
         quota_poll_status=quota_poll_status,
+        remote_sync_status=remote_sync_status,
     )
 
 

@@ -28,6 +28,8 @@ from agy_tokens.db import (
     merge_quota_snapshots,
     open_db,
     open_memory_db,
+    record_remote_export,
+    record_remote_import,
     upsert_invocations,
     write_transaction,
 )
@@ -868,6 +870,13 @@ def export_snapshot(
         except SnapshotError as exc:
             cleanup_warning = f"Could not remove old counterpart snapshot {counterpart}: {exc.detail}"
 
+    meta_conn = open_db(config.db_path)
+    try:
+        with write_transaction(meta_conn):
+            record_remote_export(meta_conn, exported_at=payload.exported_at, target=destination)
+    finally:
+        meta_conn.close()
+
     return ExportReport(
         device_id=payload.device_id,
         destination=destination,
@@ -944,6 +953,7 @@ def merge_snapshots(
         raise ValidationError("Pass either explicit snapshot paths or --target, not both.")
 
     if sources:
+        import_target = ", ".join(str(p.expanduser()) for p in sources)
         blobs, skipped_self = _collect_local_source_blobs(
             sources,
             self_device_id=sync_config.device_id,
@@ -951,6 +961,7 @@ def merge_snapshots(
         )
     else:
         resolved_store = store or open_snapshot_store(sync_config, target_override=target_override)
+        import_target = resolved_store.display_target
         blobs = []
         skipped_self = 0
         for obj in resolved_store.list_snapshots():
@@ -961,6 +972,18 @@ def merge_snapshots(
             blobs.append((label, resolved_store.get(obj.key)))
 
     if not blobs:
+        if not dry_run:
+            conn = open_db(config.db_path)
+            try:
+                with write_transaction(conn):
+                    record_remote_import(
+                        conn,
+                        imported_at=utc_now_iso(),
+                        target=import_target,
+                        snapshots_merged=0,
+                    )
+            finally:
+                conn.close()
         return MergeReport(dry_run=dry_run, sources_merged=(), sources_skipped_self=skipped_self)
 
     needs_key = any(raw.startswith(ENCRYPTED_MAGIC) for _, raw in blobs)
@@ -982,6 +1005,13 @@ def merge_snapshots(
                         source_label=label,
                         encrypted=was_encrypted,
                     ),
+                )
+            if not dry_run:
+                record_remote_import(
+                    conn,
+                    imported_at=utc_now_iso(),
+                    target=import_target,
+                    snapshots_merged=len(source_reports),
                 )
     finally:
         conn.close()

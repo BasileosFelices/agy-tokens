@@ -1289,6 +1289,11 @@ def info(
                         "redact_titles": sync_cfg.redact_titles,
                         "s3_endpoint": sync_cfg.s3.endpoint if is_s3 else None,
                         "s3_region": sync_cfg.s3.region if is_s3 else None,
+                        "last_export_at": db_info.remote_sync_status.last_export_at,
+                        "last_export_target": db_info.remote_sync_status.last_export_target,
+                        "last_import_at": db_info.remote_sync_status.last_import_at,
+                        "last_import_target": db_info.remote_sync_status.last_import_target,
+                        "last_import_snapshots": db_info.remote_sync_status.last_import_snapshots,
                     },
                 },
             )

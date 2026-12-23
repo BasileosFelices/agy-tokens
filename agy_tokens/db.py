@@ -188,6 +188,17 @@ class QuotaPollStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class RemoteSyncStatus:
+    """Device-local persisted timestamps and targets for the last snapshot export and import."""
+
+    last_export_at: str | None = None
+    last_export_target: str | None = None
+    last_import_at: str | None = None
+    last_import_target: str | None = None
+    last_import_snapshots: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectMergeRow:
     """Portable project record used when exporting or merging snapshots."""
 
@@ -752,6 +763,54 @@ def load_quota_poll_status(conn: sqlite3.Connection) -> QuotaPollStatus:
         last_error=last_error,
         consecutive_failures=failures,
     )
+
+
+def load_remote_sync_status(conn: sqlite3.Connection) -> RemoteSyncStatus:
+    """Load device-local last snapshot export/import metadata from `schema_meta`."""
+    rows = conn.execute(
+        """
+        SELECT key, value FROM schema_meta
+        WHERE key IN (
+            'remote_last_export_at',
+            'remote_last_export_target',
+            'remote_last_import_at',
+            'remote_last_import_target',
+            'remote_last_import_snapshots'
+        )
+        """,
+    ).fetchall()
+    mapping = {str(r["key"]): str(r["value"]) for r in rows}
+    raw_snaps = mapping.get("remote_last_import_snapshots", "0")
+    try:
+        snapshots = max(int(raw_snaps), 0)
+    except ValueError:
+        snapshots = 0
+    return RemoteSyncStatus(
+        last_export_at=mapping.get("remote_last_export_at") or None,
+        last_export_target=mapping.get("remote_last_export_target") or None,
+        last_import_at=mapping.get("remote_last_import_at") or None,
+        last_import_target=mapping.get("remote_last_import_target") or None,
+        last_import_snapshots=snapshots,
+    )
+
+
+def record_remote_export(conn: sqlite3.Connection, *, exported_at: str, target: str) -> None:
+    """Persist the timestamp and destination of the latest successful snapshot export."""
+    _set_schema_meta(conn, "remote_last_export_at", exported_at)
+    _set_schema_meta(conn, "remote_last_export_target", target)
+
+
+def record_remote_import(
+    conn: sqlite3.Connection,
+    *,
+    imported_at: str,
+    target: str,
+    snapshots_merged: int,
+) -> None:
+    """Persist the timestamp, source, and snapshot count of the latest successful merge/import."""
+    _set_schema_meta(conn, "remote_last_import_at", imported_at)
+    _set_schema_meta(conn, "remote_last_import_target", target)
+    _set_schema_meta(conn, "remote_last_import_snapshots", str(max(snapshots_merged, 0)))
 
 
 def record_quota_poll_failure(

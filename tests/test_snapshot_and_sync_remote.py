@@ -636,7 +636,7 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
     summary = json.loads(res_sum.stdout)
     assert summary["totals"]["calls"] == 2
 
-    # `info --format json` shows sync status without exposing secrets
+    # `info --format json` shows sync status + last export/import timestamps without exposing secrets
     res_info = runner.invoke(
         app,
         ["info", "--db", str(db_b), "--sync-config", str(sync_json), "--format", "json"],
@@ -645,7 +645,22 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
     info_json = json.loads(res_info.stdout)
     assert info_json["sync"]["configured"] is True
     assert info_json["sync"]["encrypted"] is True
+    assert info_json["sync"]["last_export_at"] is not None
+    assert info_json["sync"]["last_export_target"] == str(shared_dir / "device-b.agy-snapshot.json.gz.enc")
+    assert info_json["sync"]["last_import_at"] is not None
+    assert info_json["sync"]["last_import_target"] == str(shared_dir)
+    assert info_json["sync"]["last_import_snapshots"] == 1
     assert "shared-test-passphrase" not in res_info.stdout
+
+    # Table output also renders last export and last import cleanly
+    res_table = runner.invoke(
+        app,
+        ["info", "--db", str(db_b), "--sync-config", str(sync_json)],
+    )
+    assert res_table.exit_code == 0
+    assert "last export" in res_table.stdout
+    assert "last import" in res_table.stdout
+    assert "1 snapshot" in res_table.stdout
 
 
 def test_export_cleans_up_counterpart_when_switching_encryption_mode(tmp_path: Path) -> None:
@@ -797,3 +812,65 @@ def test_s3_counterpart_cleanup_and_403_non_fatal_warning(tmp_path: Path) -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_remote_sync_tracks_last_export_and_import_respecting_dry_run(tmp_path: Path) -> None:
+    db_a = tmp_path / "a.db"
+    db_b = tmp_path / "b.db"
+    shared_dir = tmp_path / "shared"
+
+    _seed_device_db(
+        db_a,
+        conv_id="conv-a",
+        title="Work A",
+        project_id="proj-1",
+        project_name="Proj",
+        workspace_path=str(tmp_path / "ws"),
+        transcript_path=str(tmp_path / "t.jsonl"),
+        created_at="2026-12-22T10:00:00Z",
+        tokens=(100, 200, 50),
+        quota_sampled_at="2026-12-22T10:05:00Z",
+        quota_remaining=0.9,
+        quota_reset="2026-12-29T00:00:00Z",
+    )
+
+    cfg_a = load_config(db_override=db_a)
+    sync_a = load_sync_config(cfg_a, target_override=str(shared_dir), device_override="dev-a")
+    exp = export_snapshot(cfg_a, sync_a)
+
+    # Device A recorded export, but has never imported
+    res_a = runner.invoke(app, ["info", "--db", str(db_a), "--format", "json"])
+    assert res_a.exit_code == 0
+    sync_info_a = json.loads(res_a.stdout)["sync"]
+    assert sync_info_a["last_export_at"] == exp.exported_at
+    assert sync_info_a["last_export_target"] == exp.destination
+    assert sync_info_a["last_import_at"] is None
+    assert sync_info_a["last_import_snapshots"] == 0
+
+    # Dry-run merge on Device B must NOT create DB or record last_import_at
+    cfg_b = load_config(db_override=db_b)
+    sync_b = load_sync_config(cfg_b, target_override=str(shared_dir), device_override="dev-b")
+    dry = merge_snapshots(cfg_b, sync_b, dry_run=True)
+    assert len(dry.sources_merged) == 1
+    assert not db_b.exists()
+
+    # Real merge on Device B records last_import_at, target, and count
+    real = merge_snapshots(cfg_b, sync_b)
+    assert len(real.sources_merged) == 1
+    res_b = runner.invoke(app, ["info", "--db", str(db_b), "--format", "json"])
+    assert res_b.exit_code == 0
+    sync_info_b = json.loads(res_b.stdout)["sync"]
+    assert sync_info_b["last_export_at"] is None
+    assert sync_info_b["last_import_at"] is not None
+    assert sync_info_b["last_import_target"] == str(shared_dir)
+    assert sync_info_b["last_import_snapshots"] == 1
+
+    # Merging an empty target (no other devices) still updates last_import_at with 0 snapshots
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    merge_snapshots(cfg_b, sync_b, target_override=str(empty_dir))
+    res_b2 = runner.invoke(app, ["info", "--db", str(db_b), "--format", "json"])
+    assert res_b2.exit_code == 0
+    sync_info_b2 = json.loads(res_b2.stdout)["sync"]
+    assert sync_info_b2["last_import_target"] == str(empty_dir)
+    assert sync_info_b2["last_import_snapshots"] == 0

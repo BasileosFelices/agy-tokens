@@ -15,6 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 from agy_tokens.config import SyncConfig
+from agy_tokens.db import RemoteSyncStatus
 from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.queries import (
     ConversationDetail,
@@ -578,6 +579,20 @@ def _format_sync_info(sync_config: SyncConfig) -> Text:
     return sync_line
 
 
+def _format_sync_history(status: RemoteSyncStatus, *, tz: tzinfo) -> Text | None:
+    if not status.last_export_at and not status.last_import_at:
+        return None
+    export_part = f"last export {fmt_local_ts(status.last_export_at, tz)}" if status.last_export_at else "export: never"
+    if status.last_import_at:
+        snap_word = "snapshot" if status.last_import_snapshots == 1 else "snapshots"
+        import_part = (
+            f"last import {fmt_local_ts(status.last_import_at, tz)} ({status.last_import_snapshots} {snap_word})"
+        )
+    else:
+        import_part = "import: never"
+    return Text(f"{export_part} · {import_part}", style="dim")
+
+
 def render_info(
     console: Console,
     info: DbInfo,
@@ -625,6 +640,9 @@ def render_info(
         grid.add_row("Quota", Text("no snapshots yet (run `agy-tokens quota --refresh`)", style="dim"))
     if sync_config is not None:
         grid.add_row("Remote sync", _format_sync_info(sync_config))
+    sync_hist = _format_sync_history(info.remote_sync_status, tz=tz)
+    if sync_hist is not None:
+        grid.add_row("" if sync_config is not None else "Remote sync", sync_hist)
     console.print(Panel(grid, title="agy-tokens status", border_style="blue", expand=False))
 
 
