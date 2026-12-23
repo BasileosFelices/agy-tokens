@@ -28,6 +28,7 @@ _DEFAULT_S3_TIMEOUT_SECONDS = 30.0
 _DEFAULT_HTTP_PORTS = {"http": 80, "https": 443}
 _MAX_LIST_PAGES = 1000
 _ERROR_SNIPPET_LEN = 240
+_HTTP_NOT_FOUND = 404
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,8 @@ class SnapshotStore(Protocol):
     def list_snapshots(self) -> list[SnapshotObject]: ...
 
     def get(self, key: str) -> bytes: ...
+
+    def delete_if_exists(self, name: str) -> bool: ...
 
 
 def snapshot_filename(device_id: str, *, encrypted: bool) -> str:
@@ -163,6 +166,16 @@ class LocalDirStore:
             return path.read_bytes()
         except OSError as exc:
             raise SnapshotError(f"Failed to read snapshot {path}: {exc}") from exc
+
+    def delete_if_exists(self, name: str) -> bool:
+        path = self.directory / name
+        if not path.exists() and not path.is_symlink():
+            return False
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SnapshotError(f"Failed to delete snapshot {path}: {exc}") from exc
+        return True
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -387,7 +400,7 @@ class S3Store:
     def _object_key(self, name: str) -> str:
         return f"{self.prefix}/{name}" if self.prefix else name
 
-    def _request(
+    def _request_optional(
         self,
         method: str,
         *,
@@ -395,7 +408,8 @@ class S3Store:
         query: dict[str, str] | None = None,
         body: bytes = b"",
         content_type: str | None = None,
-    ) -> bytes:
+        allow_not_found: bool = False,
+    ) -> bytes | None:
         url, headers = _sign_s3_request(
             method=method,
             endpoint_url=self.endpoint,
@@ -419,12 +433,33 @@ class S3Store:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds, context=ssl_ctx) as resp:  # noqa: S310
                 return resp.read()
         except urllib.error.HTTPError as exc:
+            if allow_not_found and exc.code == _HTTP_NOT_FOUND:
+                return None
             err_body = exc.read()
             detail = _parse_s3_error_body(err_body)
             suffix = f" ({detail})" if detail else ""
             raise SnapshotError(f"S3 {method} {self.display_target} failed with HTTP {exc.code}{suffix}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SnapshotError(f"S3 {method} {self.display_target} failed: {exc}") from exc
+
+    def _request(
+        self,
+        method: str,
+        *,
+        path: str,
+        query: dict[str, str] | None = None,
+        body: bytes = b"",
+        content_type: str | None = None,
+    ) -> bytes:
+        result = self._request_optional(
+            method,
+            path=path,
+            query=query,
+            body=body,
+            content_type=content_type,
+            allow_not_found=False,
+        )
+        return result if result is not None else b""
 
     def put(self, name: str, data: bytes) -> str:
         key = self._object_key(name)
@@ -474,6 +509,13 @@ class S3Store:
 
     def get(self, key: str) -> bytes:
         return self._request("GET", path=f"{self.bucket}/{key.lstrip('/')}")
+
+    def delete_if_exists(self, name: str) -> bool:
+        key = self._object_key(name)
+        path = f"{self.bucket}/{key}"
+        if self._request_optional("HEAD", path=path, allow_not_found=True) is None:
+            return False
+        return self._request_optional("DELETE", path=path, allow_not_found=True) is not None
 
 
 def open_snapshot_store(sync_config: SyncConfig, *, target_override: str | None = None) -> SnapshotStore:

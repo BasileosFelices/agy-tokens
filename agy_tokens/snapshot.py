@@ -89,6 +89,8 @@ class ExportReport:
     quota_latest: int
     quota_cycles: int
     quota_snapshots: int
+    removed_counterpart: str | None = None
+    cleanup_warning: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -104,6 +106,8 @@ class ExportReport:
             "quota_latest": self.quota_latest,
             "quota_cycles": self.quota_cycles,
             "quota_snapshots": self.quota_snapshots,
+            "removed_counterpart": self.removed_counterpart,
+            "cleanup_warning": self.cleanup_warning,
         }
 
 
@@ -847,6 +851,8 @@ def export_snapshot(
 
     blob = encode_snapshot_bytes(payload, encryption_key=key_text if should_encrypt else None)
 
+    removed_counterpart: str | None = None
+    cleanup_warning: str | None = None
     if output_path is not None:
         resolved_out = output_path.expanduser()
         write_bytes_atomic(resolved_out, blob)
@@ -855,6 +861,12 @@ def export_snapshot(
         resolved_store = store or open_snapshot_store(sync_config, target_override=target_override)
         filename = snapshot_filename(sync_config.device_id, encrypted=should_encrypt)
         destination = resolved_store.put(filename, blob)
+        counterpart = snapshot_filename(sync_config.device_id, encrypted=not should_encrypt)
+        try:
+            if resolved_store.delete_if_exists(counterpart):
+                removed_counterpart = counterpart
+        except SnapshotError as exc:
+            cleanup_warning = f"Could not remove old counterpart snapshot {counterpart}: {exc.detail}"
 
     return ExportReport(
         device_id=payload.device_id,
@@ -869,6 +881,8 @@ def export_snapshot(
         quota_latest=len(payload.quota_latest),
         quota_cycles=len(payload.quota_cycles),
         quota_snapshots=len(payload.quota_snapshots),
+        removed_counterpart=removed_counterpart,
+        cleanup_warning=cleanup_warning,
     )
 
 

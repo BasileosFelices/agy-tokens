@@ -783,6 +783,10 @@ def _print_export_summary(console: Console, report: ExportReport) -> None:
         f"{report.projects:,} projects · {report.quota_cycles:,} quota cycles · "
         f"{report.quota_snapshots:,} quota snapshots",
     )
+    if report.removed_counterpart:
+        console.print(f"  [dim]Removed previous counterpart snapshot: {escape(report.removed_counterpart)}[/dim]")
+    if report.cleanup_warning:
+        console.print(f"  [yellow]Warning:[/yellow] {escape(report.cleanup_warning)}")
 
 
 def _print_merge_summary(console: Console, report: MergeReport) -> None:

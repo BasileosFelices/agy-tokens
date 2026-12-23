@@ -646,3 +646,154 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
     assert info_json["sync"]["configured"] is True
     assert info_json["sync"]["encrypted"] is True
     assert "shared-test-passphrase" not in res_info.stdout
+
+
+def test_export_cleans_up_counterpart_when_switching_encryption_mode(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    shared_dir = tmp_path / "shared"
+    _seed_device_db(
+        db_path,
+        conv_id="conv-mode-switch",
+        title="Mode switch test",
+        project_id="proj-1",
+        project_name="Demo",
+        workspace_path=str(tmp_path / "demo"),
+        transcript_path=str(tmp_path / "t.jsonl"),
+        created_at="2026-12-20T10:00:00Z",
+        tokens=(100, 200, 50),
+        quota_sampled_at="2026-12-20T10:05:00Z",
+        quota_remaining=0.9,
+        quota_reset="2026-12-27T00:00:00Z",
+    )
+    (db_path.parent / "sync.json").write_text(
+        json.dumps({"target": str(shared_dir), "encryption_key": generate_encryption_key()}),
+        encoding="utf-8",
+    )
+    cfg = load_config(db_override=db_path)
+    sync_cfg = load_sync_config(cfg, device_override="laptop")
+
+    # 1. Start with plaintext export
+    rep1 = export_snapshot(cfg, sync_cfg, encrypt=False)
+    assert rep1.encrypted is False
+    assert rep1.removed_counterpart is None
+    assert [p.name for p in shared_dir.iterdir()] == ["laptop.agy-snapshot.json.gz"]
+
+    # 2. Switch to encrypted -> old plaintext file is automatically removed
+    rep2 = export_snapshot(cfg, sync_cfg, encrypt=True)
+    assert rep2.encrypted is True
+    assert rep2.removed_counterpart == "laptop.agy-snapshot.json.gz"
+    assert rep2.cleanup_warning is None
+    assert [p.name for p in shared_dir.iterdir()] == ["laptop.agy-snapshot.json.gz.enc"]
+
+    # 3. Steady-state encrypted export -> nothing removed
+    rep3 = export_snapshot(cfg, sync_cfg, encrypt=True)
+    assert rep3.removed_counterpart is None
+
+    # 4. Switch back to plaintext -> old encrypted file is automatically removed
+    rep4 = export_snapshot(cfg, sync_cfg, encrypt=False)
+    assert rep4.encrypted is False
+    assert rep4.removed_counterpart == "laptop.agy-snapshot.json.gz.enc"
+    assert [p.name for p in shared_dir.iterdir()] == ["laptop.agy-snapshot.json.gz"]
+
+
+def test_s3_counterpart_cleanup_and_403_non_fatal_warning(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    _seed_device_db(
+        db_path,
+        conv_id="conv-s3-switch",
+        title="S3 mode switch",
+        project_id="proj-1",
+        project_name="Demo",
+        workspace_path=str(tmp_path / "demo"),
+        transcript_path=str(tmp_path / "t.jsonl"),
+        created_at="2026-12-20T10:00:00Z",
+        tokens=(100, 200, 50),
+        quota_sampled_at="2026-12-20T10:05:00Z",
+        quota_remaining=0.9,
+        quota_reset="2026-12-27T00:00:00Z",
+    )
+
+    objects: dict[str, bytes] = {}
+    methods_seen: list[tuple[str, str]] = []
+    deny_delete = False
+
+    class CleanupS3Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _extract_key(self) -> str:
+            parsed = urllib.parse.urlsplit(self.path)
+            _, _bucket, key = parsed.path.split("/", 2)
+            return key
+
+        def do_PUT(self) -> None:
+            key = self._extract_key()
+            methods_seen.append(("PUT", key))
+            length = int(self.headers.get("Content-Length", "0"))
+            objects[key] = self.rfile.read(length)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            key = self._extract_key()
+            methods_seen.append(("HEAD", key))
+            self.send_response(200 if key in objects else 404)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            key = self._extract_key()
+            methods_seen.append(("DELETE", key))
+            if deny_delete:
+                body = b"<Error><Code>AccessDenied</Code><Message>Delete forbidden</Message></Error>"
+                self.send_response(403)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            objects.pop(key, None)
+            self.send_response(204)
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), CleanupS3Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = S3Store(
+            bucket="my-bucket",
+            prefix="snapshots",
+            s3_config=S3Config(
+                endpoint=f"http://127.0.0.1:{port}",
+                region="auto",
+                access_key_id="AKIA_TEST",
+                secret_access_key="SECRET_TEST",
+            ),
+        )
+        (db_path.parent / "sync.json").write_text(
+            json.dumps({"encryption_key": generate_encryption_key()}),
+            encoding="utf-8",
+        )
+        cfg = load_config(db_override=db_path)
+        sync_cfg = load_sync_config(cfg, device_override="vps")
+
+        # Steady-state plaintext export: HEAD gets 404 -> no DELETE called
+        r1 = export_snapshot(cfg, sync_cfg, encrypt=False, store=store)
+        assert r1.removed_counterpart is None
+        assert not any(m == "DELETE" for m, _ in methods_seen)
+
+        # Switch to encrypted: PUT new .enc first, then HEAD(200) + DELETE old .json.gz
+        r2 = export_snapshot(cfg, sync_cfg, encrypt=True, store=store)
+        assert r2.removed_counterpart == "vps.agy-snapshot.json.gz"
+        assert r2.cleanup_warning is None
+        assert list(objects) == ["snapshots/vps.agy-snapshot.json.gz.enc"]
+
+        # Switch back with DELETE denied (403): upload still succeeds and returns a warning
+        deny_delete = True
+        r3 = export_snapshot(cfg, sync_cfg, encrypt=False, store=store)
+        assert r3.removed_counterpart is None
+        assert r3.cleanup_warning is not None
+        assert "HTTP 403" in r3.cleanup_warning
+        assert "snapshots/vps.agy-snapshot.json.gz" in objects
+    finally:
+        server.shutdown()
+        server.server_close()
