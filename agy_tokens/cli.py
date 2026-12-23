@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from agy_tokens import __version__
-from agy_tokens.config import AppConfig, load_config, resolve_pricing_path
+from agy_tokens.config import AppConfig, load_config, load_sync_config, resolve_pricing_path
 from agy_tokens.db import open_db
 from agy_tokens.exceptions import DomainError, ValidationError
 from agy_tokens.plugin import install_plugin, uninstall_plugin
@@ -41,6 +41,7 @@ from agy_tokens.queries import (
 from agy_tokens.quota import refresh_quota
 from agy_tokens.render import (
     OutputFormat,
+    fmt_bytes,
     render_conversation_detail,
     render_conversations,
     render_days,
@@ -53,6 +54,8 @@ from agy_tokens.render import (
     write_csv,
     write_json,
 )
+from agy_tokens.snapshot import ExportReport, MergeReport, export_snapshot, merge_snapshots
+from agy_tokens.storage import is_s3_target, open_snapshot_store
 from agy_tokens.sync import sync_all
 from agy_tokens.time_utils import local_today, parse_date_arg, resolve_timezone
 
@@ -769,18 +772,217 @@ def show(
     _run_guarded(_exec)
 
 
+def _print_export_summary(console: Console, report: ExportReport) -> None:
+    enc_tag = "encrypted" if report.encrypted else "plaintext"
+    extra = ", titles redacted" if report.redacted_titles else ""
+    console.print(
+        f"[green]Exported[/green] device [bold]{escape(report.device_id)}[/bold] "
+        f"({fmt_bytes(report.bytes_written)}, {enc_tag}{extra}) → "
+        f"[dim]{escape(report.destination)}[/dim]\n"
+        f"  {report.invocations:,} invocations · {report.conversations:,} conversations · "
+        f"{report.projects:,} projects · {report.quota_cycles:,} quota cycles · "
+        f"{report.quota_snapshots:,} quota snapshots",
+    )
+
+
+def _print_merge_summary(console: Console, report: MergeReport) -> None:
+    prefix = "[yellow]Dry-run merge[/yellow]" if report.dry_run else "[green]Merged[/green]"
+    if not report.sources_merged:
+        skipped_note = (
+            f" ({report.sources_skipped_self} own snapshot(s) skipped)" if report.sources_skipped_self else ""
+        )
+        console.print(f"{prefix}: no remote snapshots found to merge{skipped_note}.")
+        return
+    skipped_note = f", {report.sources_skipped_self} own skipped" if report.sources_skipped_self else ""
+    console.print(
+        f"{prefix} {len(report.sources_merged)} snapshot(s){skipped_note} → "
+        f"[bold]+{report.invocations_inserted:,}[/bold] new / {report.invocations_updated:,} updated invocations · "
+        f"+{report.conversations_inserted:,}/{report.conversations_updated:,} conversations · "
+        f"+{report.projects_inserted:,}/{report.projects_updated:,} projects · "
+        f"+{report.quota_cycles_inserted:,}/{report.quota_cycles_updated:,} quota cycles · "
+        f"+{report.quota_snapshots_inserted:,} quota snapshots",
+    )
+    for src in report.sources_merged:
+        enc_label = "encrypted" if src.encrypted else "plaintext"
+        console.print(
+            f"  [dim]• {escape(src.device_id)} ({enc_label}, {src.exported_at}): "
+            f"+{src.invocations_inserted:,} inv, +{src.conversations_inserted:,} conv, "
+            f"+{src.quota_snapshots_inserted:,} quota snaps[/dim]",
+        )
+
+
+@app.command("export")
+def export_cmd(
+    *,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Write snapshot directly to a local file."),
+    ] = None,
+    target: Annotated[
+        str | None,
+        typer.Option("--target", "-t", help="Override sync target (local directory or s3://bucket/prefix)."),
+    ] = None,
+    device: Annotated[
+        str | None,
+        typer.Option("--device", help="Override device ID (default: AGY_TOKENS_DEVICE_ID, sync.json, or hostname)."),
+    ] = None,
+    redact_titles: Annotated[
+        bool | None,
+        typer.Option("--redact-titles/--no-redact-titles", help="Strip conversation titles from exported snapshot."),
+    ] = None,
+    encrypt: Annotated[
+        bool | None,
+        typer.Option(
+            "--encrypt/--no-encrypt",
+            help="Encrypt snapshot with AES-256-GCM (default: auto when an encryption key is configured).",
+        ),
+    ] = None,
+    sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+) -> None:
+    """Export local token & quota history to a `.json.gz` (or encrypted `.enc`) snapshot."""
+
+    def _exec() -> None:
+        if fmt == "csv":
+            raise ValidationError("`export` supports `--format table` or `--format json`.")
+        cfg = load_config(db_override=db)
+        sync_cfg = load_sync_config(
+            cfg,
+            sync_config_override=sync_config,
+            target_override=target,
+            device_override=device,
+            redact_titles_override=redact_titles,
+        )
+        report = export_snapshot(
+            cfg,
+            sync_cfg,
+            output_path=output,
+            target_override=target,
+            encrypt=encrypt,
+        )
+        if fmt == "json":
+            write_json(report.to_dict())
+        else:
+            _print_export_summary(_stderr_console, report)
+
+    _run_guarded(_exec)
+
+
+@app.command("merge")
+def merge_cmd(
+    sources: Annotated[
+        list[Path] | None,
+        typer.Argument(help="Local snapshot file(s) or directory(s) to merge (omit to pull from sync target)."),
+    ] = None,
+    *,
+    target: Annotated[
+        str | None,
+        typer.Option("--target", "-t", help="Override sync target (local directory or s3://bucket/prefix)."),
+    ] = None,
+    device: Annotated[
+        str | None,
+        typer.Option("--device", help="Override current device ID used when skipping own snapshots."),
+    ] = None,
+    include_self: Annotated[
+        bool,
+        typer.Option("--include-self", help="Also merge snapshots belonging to the current device."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview rows that would be inserted/updated without modifying usage.db."),
+    ] = False,
+    sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
+    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+) -> None:
+    """Idempotently merge one or more device snapshots into local SQLite storage."""
+
+    def _exec() -> None:
+        if fmt == "csv":
+            raise ValidationError("`merge` supports `--format table` or `--format json`.")
+        cfg = load_config(db_override=db)
+        sync_cfg = load_sync_config(
+            cfg,
+            sync_config_override=sync_config,
+            target_override=target,
+            device_override=device,
+        )
+        report = merge_snapshots(
+            cfg,
+            sync_cfg,
+            sources=sources or (),
+            target_override=target,
+            include_self=include_self,
+            dry_run=dry_run,
+        )
+        if fmt == "json":
+            write_json(report.to_dict())
+        else:
+            _print_merge_summary(_stderr_console, report)
+
+    _run_guarded(_exec)
+
+
 @app.command()
 def sync(
+    *,
     force: Annotated[bool, typer.Option("--force", help="Re-parse all transcripts even if unchanged.")] = False,
     no_api: Annotated[bool, typer.Option("--no-api", help="Skip ConversationService metadata lookup.")] = False,
     no_quota: Annotated[bool, typer.Option("--no-quota", help="Skip live quota refresh.")] = False,
+    remote: Annotated[
+        bool,
+        typer.Option(
+            "--remote",
+            help="Opt-in: after local sync, merge remote snapshots and export this device's snapshot.",
+        ),
+    ] = False,
+    target: Annotated[
+        str | None,
+        typer.Option("--target", "-t", help="Override remote sync target (requires --remote)."),
+    ] = None,
+    device: Annotated[
+        str | None,
+        typer.Option("--device", help="Override device ID for remote sync (requires --remote)."),
+    ] = None,
+    redact_titles: Annotated[
+        bool | None,
+        typer.Option(
+            "--redact-titles/--no-redact-titles", help="Strip conversation titles on export (requires --remote)."
+        ),
+    ] = None,
+    encrypt: Annotated[
+        bool | None,
+        typer.Option("--encrypt/--no-encrypt", help="Control remote snapshot encryption (requires --remote)."),
+    ] = None,
+    sync_config: Annotated[
+        Path | None,
+        typer.Option("--sync-config", help="Override sync.json path (requires --remote)."),
+    ] = None,
     quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress human-readable sync summary.")] = False,
     db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
 ) -> None:
     """Scan local Antigravity transcript logs and upsert token usage into SQLite."""
 
     def _exec() -> None:
+        if not remote and any(opt is not None for opt in (target, device, redact_titles, encrypt, sync_config)):
+            raise ValidationError(
+                "Remote sync options (--target, --device, --redact-titles, --encrypt, --sync-config) "
+                "require `--remote`.",
+            )
         cfg = load_config(db_override=db)
+        sync_cfg = None
+        remote_store = None
+        if remote:
+            sync_cfg = load_sync_config(
+                cfg,
+                sync_config_override=sync_config,
+                target_override=target,
+                device_override=device,
+                redact_titles_override=redact_titles,
+            )
+            remote_store = open_snapshot_store(sync_cfg, target_override=target)
+
         report = sync_all(cfg, force=force, use_api=not no_api)
         if not quiet:
             _stderr_console.print(
@@ -800,6 +1002,14 @@ def sync(
                 )
             elif not q_res.ok and not quiet:
                 _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh skipped: {escape(q_res.warning or '')}")
+
+        if remote and sync_cfg is not None and remote_store is not None:
+            merge_rep = merge_snapshots(cfg, sync_cfg, store=remote_store)
+            if not quiet:
+                _print_merge_summary(_stderr_console, merge_rep)
+            export_rep = export_snapshot(cfg, sync_cfg, encrypt=encrypt, store=remote_store)
+            if not quiet:
+                _print_export_summary(_stderr_console, export_rep)
 
     _run_guarded(_exec)
 
@@ -1018,6 +1228,7 @@ def quota(
 def info(
     tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps.")] = None,
     db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Show database path, record counts, and Stop hook configuration status."""
@@ -1027,6 +1238,7 @@ def info(
             raise ValidationError("`info` supports `--format table` or `--format json`.")
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
+        sync_cfg = load_sync_config(cfg, sync_config_override=sync_config)
         tz_info = resolve_timezone(tz or cfg.timezone_name)
         conn = open_db(cfg.db_path, readonly=True) if cfg.db_path.is_file() else None
         try:
@@ -1035,6 +1247,7 @@ def info(
             if conn is not None:
                 conn.close()
 
+        is_s3 = bool(sync_cfg.target and is_s3_target(sync_cfg.target))
         if fmt == "json":
             write_json(
                 {
@@ -1062,10 +1275,21 @@ def info(
                             "consecutive_failures": db_info.quota_poll_status.consecutive_failures,
                         },
                     },
+                    "sync": {
+                        "config_path": str(sync_cfg.config_path),
+                        "config_exists": sync_cfg.config_exists,
+                        "configured": bool(sync_cfg.target),
+                        "device_id": sync_cfg.device_id,
+                        "target": sync_cfg.target,
+                        "encrypted": sync_cfg.has_encryption_key,
+                        "redact_titles": sync_cfg.redact_titles,
+                        "s3_endpoint": sync_cfg.s3.endpoint if is_s3 else None,
+                        "s3_region": sync_cfg.s3.region if is_s3 else None,
+                    },
                 },
             )
         else:
-            render_info(_stdout_console, db_info, tz=tz_info, pricing=pricing)
+            render_info(_stdout_console, db_info, tz=tz_info, pricing=pricing, sync_config=sync_cfg)
 
     _run_guarded(_exec)
 

@@ -187,6 +187,75 @@ class QuotaPollStatus:
     consecutive_failures: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectMergeRow:
+    """Portable project record used when exporting or merging snapshots."""
+
+    project_id: str
+    name: str
+    workspace_paths: tuple[str, ...]
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaLatestMergeRow:
+    """Portable `quota_latest` record used when exporting or merging snapshots."""
+
+    bucket_id: str
+    group_name: str
+    bucket_name: str
+    window_type: str
+    models_description: str | None
+    remaining_fraction: float
+    reset_time: str | None
+    sampled_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaCycleMergeRow:
+    """Portable `quota_cycles` record used when exporting or merging snapshots."""
+
+    bucket_id: str
+    reset_time: str
+    window_start: str
+    window_type: str
+    group_name: str
+    bucket_name: str
+    models_description: str | None
+    first_sampled_at: str
+    last_sampled_at: str
+    first_remaining_fraction: float
+    last_remaining_fraction: float
+    min_remaining_fraction: float
+    exhausted_at: str | None
+    sample_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaSnapshotMergeRow:
+    """Portable `quota_snapshots` record (without local autoincrement ID)."""
+
+    sampled_at: str
+    bucket_id: str
+    reset_time: str | None
+    window_type: str
+    group_name: str
+    remaining_fraction: float
+
+
+def open_memory_db() -> sqlite3.Connection:
+    """Open an initialized in-memory SQLite database (used for dry-run merges when no DB exists yet)."""
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.executescript(_SCHEMA_SQL)
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+        (SCHEMA_VERSION,),
+    )
+    return conn
+
+
 def open_db(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     """Open SQLite in WAL mode with explicit transaction control (`isolation_level=None`)."""
     try:
@@ -882,3 +951,337 @@ def record_quota_poll_success(
     _set_schema_meta(conn, "quota_last_error", "")
     _set_schema_meta(conn, "quota_consecutive_failures", "0")
     return (cycles_touched, snapshots_inserted)
+
+
+def _decode_str_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, str) and item]
+
+
+def merge_projects(conn: sqlite3.Connection, rows: Sequence[ProjectMergeRow]) -> tuple[int, int]:
+    """Idempotently merge project definitions, preserving the union of workspace paths."""
+    inserted = 0
+    updated = 0
+    for row in rows:
+        existing = conn.execute(
+            "SELECT name, workspace_paths_json, updated_at FROM projects WHERE project_id = ?",
+            (row.project_id,),
+        ).fetchone()
+        if existing is None:
+            ws_json = json.dumps(list(dict.fromkeys(row.workspace_paths)))
+            conn.execute(
+                """
+                INSERT INTO projects (project_id, name, workspace_paths_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (row.project_id, row.name, ws_json, row.updated_at),
+            )
+            inserted += 1
+            continue
+
+        ex_name = str(existing["name"])
+        ex_ws_json = str(existing["workspace_paths_json"])
+        ex_updated = str(existing["updated_at"])
+
+        merged_paths = list(dict.fromkeys([*_decode_str_list(ex_ws_json), *row.workspace_paths]))
+        merged_ws_json = json.dumps(merged_paths)
+        merged_updated = max(ex_updated, row.updated_at)
+        merged_name = row.name if (row.name and row.updated_at >= ex_updated) else ex_name
+
+        if (merged_name, merged_ws_json, merged_updated) != (ex_name, ex_ws_json, ex_updated):
+            conn.execute(
+                """
+                UPDATE projects
+                SET name = ?, workspace_paths_json = ?, updated_at = ?
+                WHERE project_id = ?
+                """,
+                (merged_name, merged_ws_json, merged_updated, row.project_id),
+            )
+            updated += 1
+    return (inserted, updated)
+
+
+def _conversation_snapshot_tuple(row: sqlite3.Row) -> tuple[object, ...]:
+    return (
+        row["root_conversation_id"],
+        row["parent_conversation_id"],
+        row["is_subagent"],
+        row["project_id"],
+        row["project_name"],
+        row["title"],
+        row["title_source"],
+        row["workspace_paths_json"],
+        row["source_app"],
+        row["transcript_path"],
+        row["first_seen_at"],
+        row["last_seen_at"],
+    )
+
+
+def merge_conversation(conn: sqlite3.Connection, meta: ConversationUpsert) -> str:
+    """Idempotently merge one remote conversation and return `'inserted'`, `'updated'`, or `'unchanged'`."""
+    before = conn.execute(
+        """
+        SELECT root_conversation_id, parent_conversation_id, is_subagent,
+               project_id, project_name, title, title_source,
+               workspace_paths_json, source_app, transcript_path,
+               first_seen_at, last_seen_at
+        FROM conversations
+        WHERE conversation_id = ?
+        """,
+        (meta.conversation_id,),
+    ).fetchone()
+
+    merged_ws = meta.workspace_paths
+    if before is not None and meta.workspace_paths:
+        existing_ws = _decode_str_list(str(before["workspace_paths_json"]))
+        merged_ws = tuple(dict.fromkeys([*existing_ws, *meta.workspace_paths]))
+
+    effective_meta = ConversationUpsert(
+        conversation_id=meta.conversation_id,
+        root_conversation_id=meta.root_conversation_id,
+        parent_conversation_id=meta.parent_conversation_id,
+        project_id=meta.project_id,
+        project_name=meta.project_name,
+        project_is_authoritative=meta.project_is_authoritative,
+        title=meta.title,
+        title_source=meta.title_source,
+        workspace_paths=merged_ws,
+        source_app=meta.source_app,
+        transcript_path=None,  # Never overwrite local transcript paths from remote snapshots.
+        first_seen_at=meta.first_seen_at,
+        last_seen_at=meta.last_seen_at,
+    )
+    upsert_conversation(conn, effective_meta)
+
+    if before is None:
+        return "inserted"
+
+    after = conn.execute(
+        """
+        SELECT root_conversation_id, parent_conversation_id, is_subagent,
+               project_id, project_name, title, title_source,
+               workspace_paths_json, source_app, transcript_path,
+               first_seen_at, last_seen_at
+        FROM conversations
+        WHERE conversation_id = ?
+        """,
+        (meta.conversation_id,),
+    ).fetchone()
+    if after is not None and _conversation_snapshot_tuple(after) != _conversation_snapshot_tuple(before):
+        return "updated"
+    return "unchanged"
+
+
+def merge_quota_latest(conn: sqlite3.Connection, rows: Sequence[QuotaLatestMergeRow]) -> tuple[int, int]:
+    """Idempotently merge `quota_latest`, keeping the row with the newer `sampled_at`."""
+    inserted = 0
+    updated = 0
+    for row in rows:
+        existing = conn.execute(
+            "SELECT sampled_at FROM quota_latest WHERE bucket_id = ?",
+            (row.bucket_id,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO quota_latest (
+                    bucket_id, group_name, bucket_name, window_type,
+                    models_description, remaining_fraction, reset_time, sampled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row.bucket_id,
+                    row.group_name,
+                    row.bucket_name,
+                    row.window_type,
+                    row.models_description,
+                    row.remaining_fraction,
+                    row.reset_time,
+                    row.sampled_at,
+                ),
+            )
+            inserted += 1
+        elif row.sampled_at > str(existing["sampled_at"]):
+            conn.execute(
+                """
+                UPDATE quota_latest SET
+                    group_name = ?,
+                    bucket_name = ?,
+                    window_type = ?,
+                    models_description = COALESCE(?, models_description),
+                    remaining_fraction = ?,
+                    reset_time = ?,
+                    sampled_at = ?
+                WHERE bucket_id = ?
+                """,
+                (
+                    row.group_name,
+                    row.bucket_name,
+                    row.window_type,
+                    row.models_description,
+                    row.remaining_fraction,
+                    row.reset_time,
+                    row.sampled_at,
+                    row.bucket_id,
+                ),
+            )
+            updated += 1
+    return (inserted, updated)
+
+
+def merge_quota_cycles(conn: sqlite3.Connection, rows: Sequence[QuotaCycleMergeRow]) -> tuple[int, int]:
+    """Idempotently merge `quota_cycles` using ±60s reset matching and monotonic min/max bounds."""
+    inserted = 0
+    updated = 0
+    for row in rows:
+        existing = _find_matching_cycle_reset(conn, bucket_id=row.bucket_id, reset_time=row.reset_time)
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO quota_cycles (
+                    bucket_id, reset_time, window_start, window_type,
+                    group_name, bucket_name, models_description,
+                    first_sampled_at, last_sampled_at,
+                    first_remaining_fraction, last_remaining_fraction, min_remaining_fraction,
+                    exhausted_at, sample_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row.bucket_id,
+                    row.reset_time,
+                    row.window_start,
+                    row.window_type,
+                    row.group_name,
+                    row.bucket_name,
+                    row.models_description,
+                    row.first_sampled_at,
+                    row.last_sampled_at,
+                    row.first_remaining_fraction,
+                    row.last_remaining_fraction,
+                    row.min_remaining_fraction,
+                    row.exhausted_at,
+                    max(row.sample_count, 1),
+                ),
+            )
+            inserted += 1
+            continue
+
+        canonical_reset = str(existing["reset_time"])
+        full = conn.execute(
+            """
+            SELECT models_description, first_sampled_at, last_sampled_at,
+                   first_remaining_fraction, last_remaining_fraction,
+                   min_remaining_fraction, exhausted_at, sample_count
+            FROM quota_cycles
+            WHERE bucket_id = ? AND reset_time = ?
+            """,
+            (row.bucket_id, canonical_reset),
+        ).fetchone()
+        if full is None:
+            continue
+
+        ex_desc = str(full["models_description"]) if full["models_description"] else None
+        ex_first_at = str(full["first_sampled_at"])
+        ex_last_at = str(full["last_sampled_at"])
+        ex_first_rem = float(full["first_remaining_fraction"])
+        ex_last_rem = float(full["last_remaining_fraction"])
+        ex_min_rem = float(full["min_remaining_fraction"])
+        ex_exhausted = str(full["exhausted_at"]) if full["exhausted_at"] else None
+        ex_count = int(full["sample_count"])
+
+        first_at, first_rem = (
+            (row.first_sampled_at, row.first_remaining_fraction)
+            if row.first_sampled_at < ex_first_at
+            else (ex_first_at, ex_first_rem)
+        )
+        last_at, last_rem = (
+            (row.last_sampled_at, row.last_remaining_fraction)
+            if row.last_sampled_at > ex_last_at
+            else (ex_last_at, ex_last_rem)
+        )
+        min_rem = min(ex_min_rem, row.min_remaining_fraction)
+        exhausted_candidates = [ts for ts in (ex_exhausted, row.exhausted_at) if ts]
+        exhausted_at = min(exhausted_candidates) if exhausted_candidates else None
+        sample_count = max(ex_count, row.sample_count, 1)
+        models_desc = ex_desc or row.models_description
+
+        before_state = (ex_desc, ex_first_at, ex_last_at, ex_first_rem, ex_last_rem, ex_min_rem, ex_exhausted, ex_count)
+        after_state = (models_desc, first_at, last_at, first_rem, last_rem, min_rem, exhausted_at, sample_count)
+        if after_state != before_state:
+            conn.execute(
+                """
+                UPDATE quota_cycles SET
+                    models_description = ?,
+                    first_sampled_at = ?,
+                    last_sampled_at = ?,
+                    first_remaining_fraction = ?,
+                    last_remaining_fraction = ?,
+                    min_remaining_fraction = ?,
+                    exhausted_at = ?,
+                    sample_count = ?
+                WHERE bucket_id = ? AND reset_time = ?
+                """,
+                (
+                    models_desc,
+                    first_at,
+                    last_at,
+                    first_rem,
+                    last_rem,
+                    min_rem,
+                    exhausted_at,
+                    sample_count,
+                    row.bucket_id,
+                    canonical_reset,
+                ),
+            )
+            updated += 1
+    return (inserted, updated)
+
+
+def merge_quota_snapshots(conn: sqlite3.Connection, rows: Sequence[QuotaSnapshotMergeRow]) -> int:
+    """Idempotently merge `quota_snapshots`, deduplicating on `(bucket_id, sampled_at)`."""
+    if not rows:
+        return 0
+    existing_keys: set[tuple[str, str]] = {
+        (str(r["bucket_id"]), str(r["sampled_at"]))
+        for r in conn.execute("SELECT bucket_id, sampled_at FROM quota_snapshots")
+    }
+    to_insert: list[tuple[str, str, str | None, str, str, float]] = []
+    for row in rows:
+        key = (row.bucket_id, row.sampled_at)
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        canonical_reset = row.reset_time
+        if canonical_reset is not None:
+            matched = _find_matching_cycle_reset(conn, bucket_id=row.bucket_id, reset_time=canonical_reset)
+            if matched is not None:
+                canonical_reset = str(matched["reset_time"])
+        to_insert.append(
+            (
+                row.sampled_at,
+                row.bucket_id,
+                canonical_reset,
+                row.window_type,
+                row.group_name,
+                row.remaining_fraction,
+            ),
+        )
+    if to_insert:
+        conn.executemany(
+            """
+            INSERT INTO quota_snapshots (
+                sampled_at, bucket_id, reset_time, window_type, group_name, remaining_fraction
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            to_insert,
+        )
+    return len(to_insert)

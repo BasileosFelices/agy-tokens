@@ -118,13 +118,50 @@ agy-tokens quota --format json
 # Manual incremental sync & diagnostics
 agy-tokens sync
 agy-tokens sync --force --no-quota
+agy-tokens sync --remote                # opt-in: local sync -> merge remote -> export snapshot
 agy-tokens info
+
+# Multi-device snapshots (local files, shared folder, or Cloudflare R2 / S3)
+agy-tokens export -o ./macbook.agy-snapshot.json.gz
+agy-tokens merge ./vps.agy-snapshot.json.gz --dry-run
+agy-tokens export                       # uses sync.json / AGY_TOKENS_SYNC_TARGET
+agy-tokens merge                        # merges all other devices from sync target
 ```
+
+## Multi-Device Sync (Local Folder, Cloudflare R2, or Any S3)
+
+Each machine exports its own versioned `.agy-snapshot.json.gz` (or AES-256-GCM encrypted `.agy-snapshot.json.gz.enc`) file and idempotently merges other devices' snapshots into its local `usage.db` — never syncing SQLite WAL files directly.
+
+Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-tokens/sync.json` on macOS, `~/.local/share/agy-tokens/sync.json` on Linux) and copy the same file to each machine (`device_id` defaults to each machine's slugified hostname):
+
+```json
+{
+  "target": "s3://my-agy-tokens-bucket/snapshots",
+  "s3": {
+    "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+    "region": "auto",
+    "access_key_id": "<r2-access-key-id>",
+    "secret_access_key": "<r2-secret-access-key>"
+  },
+  "encryption_key": "base64:<output-of-openssl-rand-base64-32>",
+  "redact_titles": false
+}
+```
+
+- `target` accepts either an `s3://<bucket>[/<prefix>]` URI (Cloudflare R2, AWS S3, MinIO, Backblaze B2, DigitalOcean Spaces) or a local/synced directory path (e.g. OneDrive, iCloud Drive, Syncthing).
+- `encryption_key` accepts either a `base64:<32-byte-key>` (direct AES-256-GCM) or any passphrase (derived via `scrypt`). You can also use `"encryption_key_file"` pointing to a `chmod 600` file. When configured, `export` encrypts automatically unless `--no-encrypt` is passed, and `merge` auto-detects encrypted snapshots.
+- Restrict permissions on `sync.json` (`chmod 600 sync.json`).
 
 ## Configuration (Environment Variables)
 
 - `AGY_TOKENS_DB` — Override SQLite database path (default: OS data dir via `platformdirs` — `~/Library/Application Support/agy-tokens/usage.db` on macOS, `$XDG_DATA_HOME/agy-tokens/usage.db` or `~/.local/share/agy-tokens/usage.db` on Linux, `%LOCALAPPDATA%\agy-tokens\usage.db` on Windows).
 - `AGY_TOKENS_PRICING` — Override local API pricing cache & overrides JSON path (default: `pricing.json` alongside `usage.db`, moving with `AGY_TOKENS_DB` when overridden). User-defined entries under the `"overrides"` object in that file always take precedence over bundled and fetched rates and are preserved across `agy-tokens pricing update`.
+- `AGY_TOKENS_SYNC_CONFIG` — Override `sync.json` path (default: `sync.json` alongside `usage.db`).
+- `AGY_TOKENS_SYNC_TARGET` — Override sync target (`s3://<bucket>[/<prefix>]` or local directory path).
+- `AGY_TOKENS_DEVICE_ID` — Override device identifier used for snapshot filenames (default: slugified hostname).
+- `AGY_TOKENS_S3_ENDPOINT` / `AGY_TOKENS_S3_REGION` / `AGY_TOKENS_S3_ACCESS_KEY_ID` / `AGY_TOKENS_S3_SECRET_ACCESS_KEY` / `AGY_TOKENS_S3_SESSION_TOKEN` — Override S3/R2 settings from `sync.json` (`region` defaults to `auto`).
+- `AGY_TOKENS_SYNC_KEY` / `AGY_TOKENS_SYNC_KEY_FILE` — Override snapshot encryption key (`base64:<32-bytes>` or passphrase) or path to key file.
+- `AGY_TOKENS_REDACT_TITLES` — Set to `1` to strip conversation titles when exporting snapshots.
 - `AGY_TOKENS_TZ` — Override IANA timezone for calendar day grouping (default: system local timezone).
 - `AGY_BRAIN_DIRS` — `os.pathsep`-separated list of Antigravity brain directories to scan during `sync` (`:` on macOS/Linux, `;` on Windows).
 - `AGY_PROJECTS_DIR` — Override Antigravity projects config directory (default: `~/.gemini/config/projects`).

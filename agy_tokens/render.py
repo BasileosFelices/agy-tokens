@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from agy_tokens.config import SyncConfig
 from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.queries import (
     ConversationDetail,
@@ -562,12 +563,28 @@ def render_conversation_detail(
         )
 
 
+def _format_sync_info(sync_config: SyncConfig) -> Text:
+    if not sync_config.target:
+        return Text(
+            f"not configured (create {sync_config.config_path} or set AGY_TOKENS_SYNC_TARGET)",
+            style="dim",
+        )
+    enc_text = Text("encrypted", style="green") if sync_config.has_encryption_key else Text("plaintext", style="dim")
+    sync_line = Text.assemble(sync_config.target, f" · device: {sync_config.device_id} · ", enc_text)
+    if sync_config.redact_titles:
+        sync_line.append(" · titles redacted", style="dim")
+    if sync_config.config_exists:
+        sync_line.append(f" ({sync_config.config_path})", style="dim")
+    return sync_line
+
+
 def render_info(
     console: Console,
     info: DbInfo,
     *,
     tz: tzinfo,
     pricing: PricingCatalog | None = None,
+    sync_config: SyncConfig | None = None,
 ) -> None:
     """Render database diagnostics and Stop hook status."""
     grid = Table.grid(padding=(0, 2))
@@ -606,6 +623,8 @@ def render_info(
         grid.add_row("Quota", q_text)
     else:
         grid.add_row("Quota", Text("no snapshots yet (run `agy-tokens quota --refresh`)", style="dim"))
+    if sync_config is not None:
+        grid.add_row("Remote sync", _format_sync_info(sync_config))
     console.print(Panel(grid, title="agy-tokens status", border_style="blue", expand=False))
 
 

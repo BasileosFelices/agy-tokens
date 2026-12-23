@@ -39,3 +39,9 @@ class QuotaError(DomainError):
     """Raised when live quota usage cannot be fetched or parsed."""
 
     default_detail = "Quota error"
+
+
+class SnapshotError(DomainError):
+    """Raised when snapshots cannot be exported, encrypted, transferred, or merged."""
+
+    default_detail = "Snapshot error"
