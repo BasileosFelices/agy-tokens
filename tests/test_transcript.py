@@ -194,7 +194,7 @@ def test_parse_transcript_timings_streaming_wait_denied_and_sleep_cap(tmp_path: 
             "created_at": "2026-12-18T10:05:35Z",
             "content": "Created At: 2026-12-18T11:05:35+01:00\nCompleted At: 2026-12-18T11:06:20+01:00\nShowing binary",
         },
-        # 5) Sleep-gap > 3600s on model_seconds -> capped to None; negative skew clamped to 0
+        # 5) Sleep-gap > 1200s (e.g. 30-min sleep) on model_seconds -> capped to None
         {
             "step_index": 12,
             "type": "PLANNER_RESPONSE",
@@ -209,8 +209,8 @@ def test_parse_transcript_timings_streaming_wait_denied_and_sleep_cap(tmp_path: 
             "step_index": 13,
             "type": "GENERIC",
             "status": "DONE",
-            "created_at": "2026-12-18T12:00:00Z",
-            "content": "Created At: 2026-12-18T13:00:00+01:00\nCompleted At: 2026-12-18T13:00:02+01:00\nOK",
+            "created_at": "2026-12-18T10:36:20Z",
+            "content": "Created At: 2026-12-18T11:36:20+01:00\nCompleted At: 2026-12-18T11:36:22+01:00\nOK",
         },
         # 6) End of turn before USER_INPUT (no idle leak), followed by open final planner at EOF
         {

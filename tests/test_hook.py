@@ -220,8 +220,8 @@ def test_hook_captures_final_planner_model_seconds_and_caps_sleep_gap(
         },
     )
 
-    # Sleep-gap (> 3600s) is ignored rather than recorded.
-    hook.handle_hook_payload(payload, received_at=datetime(2026, 12, 19, 17, 0, 0, tzinfo=UTC))
+    # Sleep-gap (> 1200s, e.g. 30-min sleep) is ignored rather than recorded.
+    hook.handle_hook_payload(payload, received_at=datetime(2026, 12, 19, 15, 30, 0, tzinfo=UTC))
     conn = open_db(db_path, readonly=True)
     try:
         row = conn.execute("SELECT model_seconds FROM invocations WHERE conversation_id = ?", (conv_id,)).fetchone()
