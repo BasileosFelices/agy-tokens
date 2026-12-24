@@ -232,3 +232,56 @@ def test_mcp_exact_filters_and_no_project_choice(tmp_path: Path, monkeypatch: py
     assert not model_res.is_error
     assert model_res.structured_content is not None
     assert [m["model"] for m in model_res.structured_content["models"]] == ["gemini-3-5-flash"]
+
+
+def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_tokens.db import ConversationUpsert, open_db, upsert_conversation, upsert_invocations, write_transaction  # noqa: PLC0415
+    from agy_tokens.transcript import InvocationRecord  # noqa: PLC0415
+
+    _seed_mcp_env(tmp_path, monkeypatch)
+    db_path = tmp_path / "usage.db"
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            for cid, title, msec, tsec, wsec, out_toks in (
+                ("c-fast", "Fast", 5, 2, 0, 100),
+                ("c-slow", "Slow", 40, 10, 30, 800),
+            ):
+                upsert_conversation(conn, ConversationUpsert(conversation_id=cid, title=title))
+                upsert_invocations(
+                    conn,
+                    [
+                        InvocationRecord(
+                            cid,
+                            1,
+                            "2026-12-19T14:00:00Z",
+                            "PLANNER_RESPONSE",
+                            "gemini-4-neon-high",
+                            100,
+                            0,
+                            out_toks,
+                            model_seconds=msec,
+                            tool_seconds=tsec,
+                            user_wait_seconds=wsec,
+                        ),
+                    ],
+                )
+    finally:
+        conn.close()
+
+    res = query_usage(days=0, sort_by="time", sync_first=False)
+    assert not res.is_error
+    assert res.structured_content is not None
+    sc = res.structured_content
+    assert sc["summary"]["totals"]["model_seconds"] == 45
+    assert sc["summary"]["totals"]["tool_seconds"] == 12
+    assert sc["summary"]["totals"]["user_wait_seconds"] == 30
+    assert sc["summary"]["totals"]["timed_calls"] == 2
+    assert sc["summary"]["totals"]["output_tokens_per_sec"] == pytest.approx(20.0)
+    assert [c["conversation_id"] for c in sc["conversations"]] == ["c-slow", "c-fast"]
+
+    detail = query_usage(view="conversation", conversation_id="c-slow")
+    assert not detail.is_error
+    assert detail.structured_content is not None
+    assert detail.structured_content["totals"]["model_seconds"] == 40
+    assert detail.structured_content["totals"]["user_wait_seconds"] == 30

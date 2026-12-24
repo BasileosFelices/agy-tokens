@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
@@ -13,6 +14,7 @@ from agy_tokens.db import (
     QUOTA_EXHAUSTED_EPS,
     QuotaPollStatus,
     RemoteSyncStatus,
+    has_invocation_timing_columns,
     load_quota_poll_status,
     load_remote_sync_status,
 )
@@ -26,7 +28,7 @@ UNKNOWN_PROJECT_ID = "__unknown__"
 UNKNOWN_PROJECT_NAME = "(unknown)"
 _MIN_USED_FRACTION_FOR_ESTIMATE = 0.05
 
-SortOrder = Literal["total", "recent", "output", "uncached"]
+SortOrder = Literal["total", "recent", "output", "uncached", "time"]
 QuotaWindowFilter = Literal["weekly", "5h", "all"]
 QuotaGroupFilter = Literal["all", "gemini", "3p"]
 QuotaCycleStatus = Literal["active", "active_exhausted", "ended", "ended_exhausted"]
@@ -67,6 +69,41 @@ class TokenTotals:
 
 
 @dataclass(frozen=True, slots=True)
+class TimingTotals:
+    """Aggregated model, tool, and mid-turn user-wait durations with derived output throughput."""
+
+    model_seconds: int = 0
+    tool_seconds: int = 0
+    user_wait_seconds: int = 0
+    timed_calls: int = 0
+    timed_output_tokens: int = 0
+
+    @property
+    def active_seconds(self) -> int:
+        return self.model_seconds + self.tool_seconds
+
+    @property
+    def has_timing(self) -> bool:
+        return self.timed_calls > 0
+
+    @property
+    def output_tokens_per_sec(self) -> float | None:
+        return (self.timed_output_tokens / self.model_seconds) if self.model_seconds > 0 else None
+
+    def to_dict(self) -> dict[str, int | float | None]:
+        tps = self.output_tokens_per_sec
+        return {
+            "model_seconds": self.model_seconds,
+            "tool_seconds": self.tool_seconds,
+            "user_wait_seconds": self.user_wait_seconds,
+            "active_seconds": self.active_seconds,
+            "timed_calls": self.timed_calls,
+            "timed_output_tokens": self.timed_output_tokens,
+            "output_tokens_per_sec": round(tps, 1) if tps is not None else None,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class QueryFilter:
     """Shared filter options across all report queries."""
 
@@ -88,6 +125,7 @@ class DayRow:
     model: str | None
     totals: TokenTotals
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +136,7 @@ class ModelRow:
     totals: TokenTotals
     cost: CostBreakdown = field(default_factory=CostBreakdown)
     matched_rate: ModelRate | None = None
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +149,7 @@ class ProjectRow:
     subagents: int
     totals: TokenTotals
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +165,7 @@ class ConversationRow:
     last_seen_at: str | None
     totals: TokenTotals
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +182,7 @@ class SummaryData:
     top_models: tuple[ModelRow, ...]
     top_projects: tuple[ProjectRow, ...]
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +204,7 @@ class ConversationDetail:
     by_day: tuple[DayRow, ...]
     subagents: tuple[ConversationRow, ...]
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +278,7 @@ class QuotaCycleRow:
     est_unused_usd: float | None
     est_unused_tokens: int | None
     implied_capacity_usd: float | None
+    timing: TimingTotals = field(default_factory=TimingTotals)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +349,74 @@ def _build_where(flt: QueryFilter) -> tuple[str, list[object]]:
     return where_sql, params
 
 
+def _timing_agg_sql(conn: sqlite3.Connection, alias: str = "i") -> str:
+    if not has_invocation_timing_columns(conn):
+        return (
+            "0 AS model_seconds, 0 AS tool_seconds, 0 AS user_wait_seconds, 0 AS timed_calls, 0 AS timed_output_tokens"
+        )
+    return (
+        f"COALESCE(SUM({alias}.model_seconds), 0) AS model_seconds, "
+        f"COALESCE(SUM({alias}.tool_seconds), 0) AS tool_seconds, "
+        f"COALESCE(SUM({alias}.user_wait_seconds), 0) AS user_wait_seconds, "
+        f"COUNT({alias}.model_seconds) AS timed_calls, "
+        f"COALESCE(SUM(CASE WHEN {alias}.model_seconds > 0 THEN {alias}.output_tokens ELSE 0 END), 0) "
+        f"AS timed_output_tokens"
+    )
+
+
+def _timing_row_sql(conn: sqlite3.Connection, alias: str = "i") -> str:
+    if not has_invocation_timing_columns(conn):
+        return "NULL AS model_seconds, NULL AS tool_seconds, NULL AS user_wait_seconds"
+    return f"{alias}.model_seconds, {alias}.tool_seconds, {alias}.user_wait_seconds"
+
+
+def _timing_from_row(row: sqlite3.Row) -> TimingTotals:
+    return TimingTotals(
+        model_seconds=int(row["model_seconds"] or 0),
+        tool_seconds=int(row["tool_seconds"] or 0),
+        user_wait_seconds=int(row["user_wait_seconds"] or 0),
+        timed_calls=int(row["timed_calls"] or 0),
+        timed_output_tokens=int(row["timed_output_tokens"] or 0),
+    )
+
+
+def _accumulate_timing_row(acc: list[int], row: sqlite3.Row, *, output: int) -> None:
+    m_sec = row["model_seconds"]
+    t_sec = row["tool_seconds"]
+    w_sec = row["user_wait_seconds"]
+    if m_sec is not None:
+        m_val = int(m_sec)
+        acc[0] += m_val
+        acc[3] += 1
+        if m_val > 0:
+            acc[4] += output
+    if t_sec is not None:
+        acc[1] += int(t_sec)
+    if w_sec is not None:
+        acc[2] += int(w_sec)
+
+
+def _timing_from_acc(acc: list[int]) -> TimingTotals:
+    return TimingTotals(
+        model_seconds=acc[0],
+        tool_seconds=acc[1],
+        user_wait_seconds=acc[2],
+        timed_calls=acc[3],
+        timed_output_tokens=acc[4],
+    )
+
+
+def sum_timings(items: Sequence[TimingTotals]) -> TimingTotals:
+    """Sum a sequence of `TimingTotals`."""
+    return TimingTotals(
+        model_seconds=sum(t.model_seconds for t in items),
+        tool_seconds=sum(t.tool_seconds for t in items),
+        user_wait_seconds=sum(t.user_wait_seconds for t in items),
+        timed_calls=sum(t.timed_calls for t in items),
+        timed_output_tokens=sum(t.timed_output_tokens for t in items),
+    )
+
+
 def _totals_from_row(row: sqlite3.Row) -> TokenTotals:
     return TokenTotals(
         calls=int(row["calls"] or 0),
@@ -353,12 +465,14 @@ def query_by_day(
     by_model: bool = False,
     pricing: PricingCatalog | None = None,
 ) -> list[DayRow]:
-    """Aggregate token usage and estimated API cost by local calendar day (optionally by model)."""
+    """Aggregate token usage, estimated API cost, and timing by local calendar day (optionally by model)."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
+    timing_cols = _timing_row_sql(conn, "i")
     sql = f"""
         SELECT i.created_at, i.model,
-               i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens
+               i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens,
+               {timing_cols}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         LEFT JOIN projects p ON p.project_id = c.project_id
@@ -367,6 +481,7 @@ def query_by_day(
 
     buckets: dict[tuple[date, str | None], list[int]] = {}
     cost_buckets: dict[tuple[date, str | None], list[float]] = {}
+    timing_buckets: dict[tuple[date, str | None], list[int]] = {}
     for row in conn.execute(sql, params):
         local_day = to_local_date(row["created_at"], flt.tz)
         model_str = str(row["model"])
@@ -379,16 +494,20 @@ def query_by_day(
             buckets[key] = [1, uncached, cached, output]
             c_acc = [0.0, 0.0, 0.0, 0.0, 0.0]
             cost_buckets[key] = c_acc
+            t_acc = [0, 0, 0, 0, 0]
+            timing_buckets[key] = t_acc
         else:
             acc[0] += 1
             acc[1] += uncached
             acc[2] += cached
             acc[3] += output
             c_acc = cost_buckets[key]
+            t_acc = timing_buckets[key]
         _accumulate_cost(
             c_acc,
             catalog.estimate_tokens(model_str, calls=1, uncached_input=uncached, cache_read=cached, output=output),
         )
+        _accumulate_timing_row(t_acc, row, output=output)
 
     rows: list[DayRow] = []
     for (local_day, model_name), acc in sorted(
@@ -402,6 +521,7 @@ def query_by_day(
                 model=model_name,
                 totals=TokenTotals(calls=acc[0], uncached_input=acc[1], cache_read=acc[2], output=acc[3]),
                 cost=_cost_from_acc(cost_buckets[(local_day, model_name)]),
+                timing=_timing_from_acc(timing_buckets[(local_day, model_name)]),
             ),
         )
     return rows
@@ -413,15 +533,17 @@ def query_by_model(
     *,
     pricing: PricingCatalog | None = None,
 ) -> list[ModelRow]:
-    """Aggregate token usage and estimated API cost grouped by model, sorted by total tokens descending."""
+    """Aggregate token usage, estimated API cost, and timing grouped by model, sorted by total tokens descending."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
+    timing_agg = _timing_agg_sql(conn, "i")
     sql = f"""
         SELECT i.model AS model,
                COUNT(*) AS calls,
                SUM(i.uncached_input_tokens) AS uncached_input,
                SUM(i.cache_read_tokens) AS cache_read,
-               SUM(i.output_tokens) AS output
+               SUM(i.output_tokens) AS output,
+               {timing_agg}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         LEFT JOIN projects p ON p.project_id = c.project_id
@@ -441,7 +563,15 @@ def query_by_model(
             cache_read=totals.cache_read,
             output=totals.output,
         )
-        rows.append(ModelRow(model=model_name, totals=totals, cost=cost, matched_rate=rate))
+        rows.append(
+            ModelRow(
+                model=model_name,
+                totals=totals,
+                cost=cost,
+                matched_rate=rate,
+                timing=_timing_from_row(row),
+            ),
+        )
     return rows
 
 
@@ -451,11 +581,12 @@ def query_by_project(
     *,
     pricing: PricingCatalog | None = None,
 ) -> list[ProjectRow]:
-    """Aggregate token usage and exact per-model API cost grouped by Antigravity project."""
+    """Aggregate token usage, exact per-model API cost, and timing grouped by Antigravity project."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
     pid_expr = effective_project_id_expr("c")
     pname_expr = effective_project_name_expr("c", "p")
+    timing_agg = _timing_agg_sql(conn, "i")
     sql = f"""
         SELECT {pid_expr} AS project_id,
                {pname_expr} AS project_name,
@@ -465,7 +596,8 @@ def query_by_project(
                COUNT(*) AS calls,
                SUM(i.uncached_input_tokens) AS uncached_input,
                SUM(i.cache_read_tokens) AS cache_read,
-               SUM(i.output_tokens) AS output
+               SUM(i.output_tokens) AS output,
+               {timing_agg}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         LEFT JOIN projects p ON p.project_id = c.project_id
@@ -517,6 +649,7 @@ def query_by_project(
                 if str(row["project_id"]) in cost_by_project
                 else CostBreakdown()
             ),
+            timing=_timing_from_row(row),
         )
         for row in raw_rows
     ]
@@ -531,15 +664,18 @@ def query_by_conversation(
     sort_by: SortOrder = "total",
     pricing: PricingCatalog | None = None,
 ) -> list[ConversationRow]:
-    """Aggregate token usage and API cost per conversation (rolling up subagents into root by default)."""
+    """Aggregate token usage, API cost, and timing per conversation (rolling up subagents into root by default)."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
+    has_timings = has_invocation_timing_columns(conn)
+    timing_agg = _timing_agg_sql(conn, "i")
 
     order_expr = {
         "total": "(SUM(i.uncached_input_tokens) + SUM(i.cache_read_tokens) + SUM(i.output_tokens)) DESC",
         "recent": "MAX(i.created_at) DESC",
         "output": "SUM(i.output_tokens) DESC",
         "uncached": "SUM(i.uncached_input_tokens) DESC",
+        "time": "COALESCE(SUM(i.model_seconds), 0) DESC" if has_timings else "MAX(i.created_at) DESC",
     }[sort_by]
 
     limit_sql = "LIMIT ?" if limit > 0 else ""
@@ -565,7 +701,8 @@ def query_by_conversation(
                    COUNT(*) AS calls,
                    SUM(i.uncached_input_tokens) AS uncached_input,
                    SUM(i.cache_read_tokens) AS cache_read,
-                   SUM(i.output_tokens) AS output
+                   SUM(i.output_tokens) AS output,
+                   {timing_agg}
             FROM invocations i
             JOIN conversations c ON c.conversation_id = i.conversation_id
             LEFT JOIN projects p ON p.project_id = c.project_id
@@ -589,7 +726,8 @@ def query_by_conversation(
                    COUNT(*) AS calls,
                    SUM(i.uncached_input_tokens) AS uncached_input,
                    SUM(i.cache_read_tokens) AS cache_read,
-                   SUM(i.output_tokens) AS output
+                   SUM(i.output_tokens) AS output,
+                   {timing_agg}
             FROM invocations i
             JOIN conversations c ON c.conversation_id = i.conversation_id
             LEFT JOIN projects p ON p.project_id = c.project_id
@@ -652,6 +790,7 @@ def query_by_conversation(
                 if str(row["conv_id"]) in cost_by_conv
                 else CostBreakdown()
             ),
+            timing=_timing_from_row(row),
         )
         for row in raw_rows
     ]
@@ -664,15 +803,17 @@ def query_summary(
     top_n: int = 5,
     pricing: PricingCatalog | None = None,
 ) -> SummaryData:
-    """Compute top-level dashboard totals alongside top models, projects, and estimated API cost."""
+    """Compute top-level dashboard totals alongside top models, projects, timing, and estimated API cost."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
     pid_expr = effective_project_id_expr("c")
+    timing_agg = _timing_agg_sql(conn, "i")
     sql = f"""
         SELECT COUNT(*) AS calls,
                COALESCE(SUM(i.uncached_input_tokens), 0) AS uncached_input,
                COALESCE(SUM(i.cache_read_tokens), 0) AS cache_read,
                COALESCE(SUM(i.output_tokens), 0) AS output,
+               {timing_agg},
                COUNT(DISTINCT c.root_conversation_id) AS root_conversations,
                COUNT(DISTINCT CASE WHEN c.conversation_id != c.root_conversation_id
                                    THEN c.conversation_id END) AS subagents,
@@ -687,6 +828,7 @@ def query_summary(
     """  # noqa: S608
     row = conn.execute(sql, params).fetchone()
     totals = _totals_from_row(row)
+    timing = _timing_from_row(row)
     all_models = query_by_model(conn, flt, pricing=catalog)
     summary_cost = sum_costs([m.cost for m in all_models])
     top_models = tuple(all_models[:top_n])
@@ -703,6 +845,7 @@ def query_summary(
         top_models=top_models,
         top_projects=top_projects,
         cost=summary_cost,
+        timing=timing,
     )
 
 
@@ -714,21 +857,23 @@ def _query_subagent_rows(
     project_name: str,
     catalog: PricingCatalog,
 ) -> list[ConversationRow]:
+    timing_agg = _timing_agg_sql(conn, "i")
     raw_subs = conn.execute(
-        """
+        f"""
         SELECT c.conversation_id, c.root_conversation_id,
                COALESCE(c.title, '(subagent)') AS title,
                MAX(i.created_at) AS last_seen_at,
                COUNT(*) AS calls,
                SUM(i.uncached_input_tokens) AS uncached_input,
                SUM(i.cache_read_tokens) AS cache_read,
-               SUM(i.output_tokens) AS output
+               SUM(i.output_tokens) AS output,
+               {timing_agg}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         WHERE c.root_conversation_id = ? AND c.conversation_id != ?
         GROUP BY c.conversation_id
         ORDER BY (SUM(i.uncached_input_tokens) + SUM(i.cache_read_tokens) + SUM(i.output_tokens)) DESC
-        """,
+        """,  # noqa: S608
         (root_id, conv_id),
     ).fetchall()
     if not raw_subs:
@@ -777,6 +922,7 @@ def _query_subagent_rows(
                 if str(r["conversation_id"]) in sub_costs
                 else CostBreakdown()
             ),
+            timing=_timing_from_row(r),
         )
         for r in raw_subs
     ]
@@ -832,12 +978,16 @@ def query_conversation_detail(
     scope_clause = "c.root_conversation_id = ?" if include_children else "c.conversation_id = ?"
     scope_param = root_id if include_children else conv_id
 
+    timing_agg = _timing_agg_sql(conn, "i")
+    timing_cols = _timing_row_sql(conn, "i")
+
     total_row = conn.execute(
         f"""
         SELECT COUNT(*) AS calls,
                COALESCE(SUM(i.uncached_input_tokens), 0) AS uncached_input,
                COALESCE(SUM(i.cache_read_tokens), 0) AS cache_read,
-               COALESCE(SUM(i.output_tokens), 0) AS output
+               COALESCE(SUM(i.output_tokens), 0) AS output,
+               {timing_agg}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         WHERE {scope_clause}
@@ -852,7 +1002,8 @@ def query_conversation_detail(
                COUNT(*) AS calls,
                SUM(i.uncached_input_tokens) AS uncached_input,
                SUM(i.cache_read_tokens) AS cache_read,
-               SUM(i.output_tokens) AS output
+               SUM(i.output_tokens) AS output,
+               {timing_agg}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         WHERE {scope_clause}
@@ -871,15 +1022,25 @@ def query_conversation_detail(
             cache_read=m_totals.cache_read,
             output=m_totals.output,
         )
-        model_rows.append(ModelRow(model=model_name, totals=m_totals, cost=m_cost, matched_rate=m_rate))
+        model_rows.append(
+            ModelRow(
+                model=model_name,
+                totals=m_totals,
+                cost=m_cost,
+                matched_rate=m_rate,
+                timing=_timing_from_row(r),
+            ),
+        )
 
     total_cost = sum_costs([m.cost for m in model_rows])
 
     day_buckets: dict[date, list[int]] = {}
     day_cost_buckets: dict[date, list[float]] = {}
+    day_timing_buckets: dict[date, list[int]] = {}
     for r in conn.execute(
         f"""
-        SELECT i.created_at, i.model, i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens
+        SELECT i.created_at, i.model, i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens,
+               {timing_cols}
         FROM invocations i
         JOIN conversations c ON c.conversation_id = i.conversation_id
         WHERE {scope_clause}
@@ -906,6 +1067,8 @@ def query_conversation_detail(
                 output=output,
             ),
         )
+        t_acc = day_timing_buckets.setdefault(local_day, [0, 0, 0, 0, 0])
+        _accumulate_timing_row(t_acc, r, output=output)
 
     day_rows = [
         DayRow(
@@ -914,6 +1077,7 @@ def query_conversation_detail(
             model=None,
             totals=TokenTotals(calls=acc[0], uncached_input=acc[1], cache_read=acc[2], output=acc[3]),
             cost=_cost_from_acc(day_cost_buckets[d]),
+            timing=_timing_from_acc(day_timing_buckets[d]),
         )
         for d, acc in sorted(day_buckets.items())
     ]
@@ -946,6 +1110,7 @@ def query_conversation_detail(
         by_day=tuple(day_rows),
         subagents=tuple(subagent_rows),
         cost=total_cost,
+        timing=_timing_from_row(total_row),
     )
 
 
@@ -1199,8 +1364,9 @@ def _aggregate_cycle_usage(
     reset_time: str,
     group_key: QuotaGroupKey | None,
     pricing: PricingCatalog,
-) -> tuple[TokenTotals, CostBreakdown, int]:
+) -> tuple[TokenTotals, CostBreakdown, TimingTotals, int]:
     by_model: dict[str, list[int]] = {}
+    timing_acc = [0, 0, 0, 0, 0]
     unattributed = 0
     for inv in rows:
         ts = str(inv["created_at"])
@@ -1213,6 +1379,7 @@ def _aggregate_cycle_usage(
             continue
         if group_key is None or inv_group != group_key:
             continue
+        output = int(inv["output_tokens"])
         acc = by_model.get(model)
         if acc is None:
             acc = [0, 0, 0, 0]
@@ -1220,7 +1387,8 @@ def _aggregate_cycle_usage(
         acc[0] += 1
         acc[1] += int(inv["uncached_input_tokens"])
         acc[2] += int(inv["cache_read_tokens"])
-        acc[3] += int(inv["output_tokens"])
+        acc[3] += output
+        _accumulate_timing_row(timing_acc, inv, output=output)
 
     calls = 0
     unc = 0
@@ -1242,7 +1410,7 @@ def _aggregate_cycle_usage(
             ),
         )
     totals = TokenTotals(calls=calls, uncached_input=unc, cache_read=cache, output=out)
-    return totals, sum_costs(costs), unattributed
+    return totals, sum_costs(costs), _timing_from_acc(timing_acc), unattributed
 
 
 def query_quota_cycles(
@@ -1293,13 +1461,15 @@ def query_quota_cycles(
 
     min_start = min(str(r["window_start"]) for r, _ in filtered_cycles)
     max_reset = max(str(r["reset_time"]) for r, _ in filtered_cycles)
+    timing_cols = _timing_row_sql(conn, "invocations")
     inv_rows = conn.execute(
-        """
-        SELECT created_at, model, uncached_input_tokens, cache_read_tokens, output_tokens
+        f"""
+        SELECT created_at, model, uncached_input_tokens, cache_read_tokens, output_tokens,
+               {timing_cols}
         FROM invocations
         WHERE created_at >= ? AND created_at < ?
         ORDER BY created_at ASC
-        """,
+        """,  # noqa: S608
         (min_start, max_reset),
     ).fetchall()
 
@@ -1313,7 +1483,7 @@ def query_quota_cycles(
         min_rem = float(row["min_remaining_fraction"])
         exhausted_at = str(row["exhausted_at"]) if row["exhausted_at"] else None
 
-        totals, cost, unattributed = _aggregate_cycle_usage(
+        totals, cost, timing, unattributed = _aggregate_cycle_usage(
             inv_rows,
             window_start=window_start,
             reset_time=reset_time,
@@ -1357,6 +1527,7 @@ def query_quota_cycles(
                 est_unused_usd=est_unused_usd,
                 est_unused_tokens=est_unused_tokens,
                 implied_capacity_usd=implied_cap,
+                timing=timing,
             ),
         )
     return tuple(results)

@@ -29,6 +29,7 @@ from agy_tokens.queries import (
     QuotaGroupFilter,
     QuotaWindowFilter,
     SortOrder,
+    TimingTotals,
     query_by_conversation,
     query_by_day,
     query_by_model,
@@ -105,6 +106,38 @@ def _csv_cost_cells(cost: CostBreakdown, *, cost_detail: bool) -> list[object]:
             cost.unpriced_calls,
         ]
     return [info["est_cost_usd"] if info["est_cost_usd"] is not None else ""]
+
+
+def _csv_timing_headers(*, timing_detail: bool) -> list[str]:
+    if timing_detail:
+        return [
+            "model_seconds",
+            "tool_seconds",
+            "user_wait_seconds",
+            "active_seconds",
+            "timed_calls",
+            "output_tokens_per_sec",
+        ]
+    return []
+
+
+def _csv_timing_cells(timing: TimingTotals, *, timing_detail: bool) -> list[object]:
+    if not timing_detail:
+        return []
+    info = timing.to_dict()
+    return [
+        info["model_seconds"],
+        info["tool_seconds"],
+        info["user_wait_seconds"],
+        info["active_seconds"],
+        info["timed_calls"],
+        info["output_tokens_per_sec"] if info["output_tokens_per_sec"] is not None else "",
+    ]
+
+
+def _validate_detail_flags(*, costs: bool, timing: bool) -> None:
+    if costs and timing:
+        raise ValidationError("Use either --costs or --timing, not both.")
 
 
 def _resolve_filter(
@@ -192,6 +225,10 @@ def summary(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Show overall token usage totals with top models and projects."""
@@ -199,6 +236,7 @@ def summary(
     def _exec() -> None:
         if fmt == "csv":
             raise ValidationError("`summary` supports `--format table` or `--format json`.")
+        _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(cfg, days=days, since=since, until=until, project=project, model=model, tz_name=tz)
@@ -211,7 +249,7 @@ def summary(
         if fmt == "json":
             write_json(
                 {
-                    "totals": {**data.totals.to_dict(), **data.cost.to_dict()},
+                    "totals": {**data.totals.to_dict(), **data.cost.to_dict(), **data.timing.to_dict()},
                     "root_conversations": data.root_conversations,
                     "subagents": data.subagents,
                     "distinct_models": data.distinct_models,
@@ -219,7 +257,8 @@ def summary(
                     "earliest_at": data.earliest_at,
                     "latest_at": data.latest_at,
                     "top_models": [
-                        {"model": m.model, **m.totals.to_dict(), **m.cost.to_dict()} for m in data.top_models
+                        {"model": m.model, **m.totals.to_dict(), **m.cost.to_dict(), **m.timing.to_dict()}
+                        for m in data.top_models
                     ],
                     "top_projects": [
                         {
@@ -229,6 +268,7 @@ def summary(
                             "subagents": p.subagents,
                             **p.totals.to_dict(),
                             **p.cost.to_dict(),
+                            **p.timing.to_dict(),
                         }
                         for p in data.top_projects
                     ],
@@ -243,6 +283,7 @@ def summary(
                 title=f"Antigravity Token Summary{_filter_subtitle(flt)}",
                 exact=exact,
                 cost_detail=costs,
+                timing_detail=timing,
             )
 
     _run_guarded(_exec)
@@ -274,11 +315,16 @@ def days(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by local calendar day."""
 
     def _exec() -> None:
+        _validate_detail_flags(costs=costs, timing=timing)
         effective_days = last_days
         if not show_all and effective_days is None and since is None:
             effective_days = 14
@@ -308,6 +354,7 @@ def days(
                         **({"model": r.model} if by_model else {}),
                         **r.totals.to_dict(),
                         **r.cost.to_dict(),
+                        **r.timing.to_dict(),
                     }
                     for r in rows
                 ],
@@ -320,6 +367,7 @@ def days(
                 ["calls", "uncached_input", "cache_read", "total_input", "cache_hit_pct", "output", "total_tokens"],
             )
             headers.extend(_csv_cost_headers(cost_detail=costs))
+            headers.extend(_csv_timing_headers(timing_detail=timing))
             csv_rows = [
                 [
                     r.day,
@@ -333,6 +381,7 @@ def days(
                     r.totals.output,
                     r.totals.total_tokens,
                     *_csv_cost_cells(r.cost, cost_detail=costs),
+                    *_csv_timing_cells(r.timing, timing_detail=timing),
                 ]
                 for r in rows
             ]
@@ -345,6 +394,7 @@ def days(
                 title=f"Token Usage by Day{_filter_subtitle(flt)}",
                 exact=exact,
                 cost_detail=costs,
+                timing_detail=timing,
             )
 
     _run_guarded(_exec)
@@ -373,11 +423,16 @@ def models(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by model."""
 
     def _exec() -> None:
+        _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -402,6 +457,7 @@ def models(
                         "model": r.model,
                         **r.totals.to_dict(),
                         **r.cost.to_dict(),
+                        **r.timing.to_dict(),
                         "rate": r.matched_rate.to_dict() if r.matched_rate is not None else None,
                     }
                     for r in rows
@@ -419,6 +475,7 @@ def models(
                     "output",
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
+                    *_csv_timing_headers(timing_detail=timing),
                 ],
                 [
                     [
@@ -431,6 +488,7 @@ def models(
                         r.totals.output,
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
+                        *_csv_timing_cells(r.timing, timing_detail=timing),
                     ]
                     for r in rows
                 ],
@@ -442,6 +500,7 @@ def models(
                 title=f"Token Usage by Model{_filter_subtitle(flt)}",
                 exact=exact,
                 cost_detail=costs,
+                timing_detail=timing,
             )
 
     _run_guarded(_exec)
@@ -470,11 +529,16 @@ def projects(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by Antigravity project."""
 
     def _exec() -> None:
+        _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -502,6 +566,7 @@ def projects(
                         "subagents": r.subagents,
                         **r.totals.to_dict(),
                         **r.cost.to_dict(),
+                        **r.timing.to_dict(),
                     }
                     for r in rows
                 ],
@@ -521,6 +586,7 @@ def projects(
                     "output",
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
+                    *_csv_timing_headers(timing_detail=timing),
                 ],
                 [
                     [
@@ -536,6 +602,7 @@ def projects(
                         r.totals.output,
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
+                        *_csv_timing_cells(r.timing, timing_detail=timing),
                     ]
                     for r in rows
                 ],
@@ -547,6 +614,7 @@ def projects(
                 title=f"Token Usage by Project{_filter_subtitle(flt)}",
                 exact=exact,
                 cost_detail=costs,
+                timing_detail=timing,
             )
 
     _run_guarded(_exec)
@@ -567,7 +635,7 @@ def conversations(
     limit: Annotated[int, typer.Option("--limit", "-n", help="Max conversations to show (0 for all).")] = 25,
     sort_by: Annotated[
         SortOrder,
-        typer.Option("--sort", "-s", help="Sort order: total, recent, output, or uncached."),
+        typer.Option("--sort", "-s", help="Sort order: total, recent, output, uncached, or time."),
     ] = "total",
     rollup: Annotated[
         bool,
@@ -584,6 +652,10 @@ def conversations(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage per conversation (with optional subagent roll-up)."""
@@ -591,6 +663,7 @@ def conversations(
     def _exec() -> None:
         if limit < 0:
             raise ValidationError("--limit must be 0 or a positive integer.")
+        _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -628,6 +701,7 @@ def conversations(
                         "last_seen_at": r.last_seen_at,
                         **r.totals.to_dict(),
                         **r.cost.to_dict(),
+                        **r.timing.to_dict(),
                     }
                     for r in rows
                 ],
@@ -650,6 +724,7 @@ def conversations(
                     "output",
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
+                    *_csv_timing_headers(timing_detail=timing),
                 ],
                 [
                     [
@@ -668,6 +743,7 @@ def conversations(
                         r.totals.output,
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
+                        *_csv_timing_cells(r.timing, timing_detail=timing),
                     ]
                     for r in rows
                 ],
@@ -681,6 +757,7 @@ def conversations(
                 title=f"Token Usage by Conversation{mode_label}{_filter_subtitle(flt)}",
                 exact=exact,
                 cost_detail=costs,
+                timing_detail=timing,
             )
 
     _run_guarded(_exec)
@@ -705,6 +782,10 @@ def show(
         bool,
         typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
     ] = False,
+    timing: Annotated[
+        bool,
+        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Inspect model, daily, and subagent token breakdown for one conversation."""
@@ -712,6 +793,7 @@ def show(
     def _exec() -> None:
         if fmt == "csv":
             raise ValidationError("`show` supports `--format table` or `--format json`.")
+        _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         tz_info = resolve_timezone(tz or cfg.timezone_name)
@@ -740,18 +822,25 @@ def show(
                     "first_seen_at": detail.first_seen_at,
                     "last_seen_at": detail.last_seen_at,
                     "rollup_subagents": detail.rollup_subagents,
-                    "totals": {**detail.totals.to_dict(), **detail.cost.to_dict()},
+                    "totals": {**detail.totals.to_dict(), **detail.cost.to_dict(), **detail.timing.to_dict()},
                     "by_model": [
                         {
                             "model": m.model,
                             **m.totals.to_dict(),
                             **m.cost.to_dict(),
+                            **m.timing.to_dict(),
                             "rate": m.matched_rate.to_dict() if m.matched_rate is not None else None,
                         }
                         for m in detail.by_model
                     ],
                     "by_day": [
-                        {"date": d.day, "weekday": d.weekday, **d.totals.to_dict(), **d.cost.to_dict()}
+                        {
+                            "date": d.day,
+                            "weekday": d.weekday,
+                            **d.totals.to_dict(),
+                            **d.cost.to_dict(),
+                            **d.timing.to_dict(),
+                        }
                         for d in detail.by_day
                     ],
                     "subagents": [
@@ -761,13 +850,21 @@ def show(
                             "last_seen_at": s.last_seen_at,
                             **s.totals.to_dict(),
                             **s.cost.to_dict(),
+                            **s.timing.to_dict(),
                         }
                         for s in detail.subagents
                     ],
                 },
             )
         else:
-            render_conversation_detail(_stdout_console, detail, tz=tz_info, exact=exact, cost_detail=costs)
+            render_conversation_detail(
+                _stdout_console,
+                detail,
+                tz=tz_info,
+                exact=exact,
+                cost_detail=costs,
+                timing_detail=timing,
+            )
 
     _run_guarded(_exec)
 

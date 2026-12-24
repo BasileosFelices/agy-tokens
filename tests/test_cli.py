@@ -272,3 +272,117 @@ def test_cli_hook_help_does_not_hit_fast_path(
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
     assert "Stop hook JSON payload" in captured.out
+
+
+def test_cli_timing_flag_sort_and_csv_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "usage.db"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True)
+
+    for conv_id, title, start_ts, gen_ts, comp_ts, out_toks in (
+        (
+            "aaaa0000-0000-0000-0000-000000000001",
+            "Fast conv",
+            "2026-12-19T10:00:00Z",
+            "2026-12-19T10:00:05Z",
+            "2026-12-19T10:00:07Z",
+            250,
+        ),
+        (
+            "bbbb0000-0000-0000-0000-000000000002",
+            "Slow thinking conv",
+            "2026-12-19T11:00:00Z",
+            "2026-12-19T11:01:00Z",
+            "2026-12-19T11:01:05Z",
+            1200,
+        ),
+    ):
+        tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True)
+        tpath.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "created_at": start_ts,
+                            "content": f"<USER_REQUEST>{title}</USER_REQUEST>",
+                        },
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": start_ts,
+                            "model": "gemini-4-neon-high",
+                            "input_tokens": 1000,
+                            "cache_read_tokens": 4000,
+                            "output_tokens": out_toks,
+                            "tool_calls": [{"name": "read_file"}],
+                        },
+                    ),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "created_at": gen_ts,
+                            "content": f"Created At: {gen_ts}\nCompleted At: {comp_ts}\nOK",
+                        },
+                    ),
+                ],
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_dir))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_HOOKS_FILE", str(tmp_path / "hooks.json"))
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    assert runner.invoke(app, ["sync", "--no-api", "--no-quota"]).exit_code == 0
+
+    # Default models table stays unchanged (no Model/Tools/Wait timing columns)
+    res_default = runner.invoke(app, ["models"], env={"COLUMNS": "140"})
+    assert res_default.exit_code == 0
+    assert "Uncached" in res_default.stdout
+    assert "Out/s" not in res_default.stdout
+
+    # -t / --timing switches to timing breakdown
+    res_timing = runner.invoke(app, ["models", "-t"], env={"COLUMNS": "140"})
+    assert res_timing.exit_code == 0
+    for col in ("Model", "Tools", "Wait", "Active", "Out/s", "Timed", "1m 5s"):
+        assert col in res_timing.stdout
+
+    # --costs and --timing are mutually exclusive
+    res_both = runner.invoke(app, ["models", "--costs", "--timing"])
+    assert res_both.exit_code == 1
+
+    # Default CSV unchanged; --timing appends timing columns
+    res_csv_default = runner.invoke(app, ["models", "--format", "csv"])
+    assert "model_seconds" not in res_csv_default.stdout
+    res_csv_timing = runner.invoke(app, ["models", "--timing", "--format", "csv"])
+    expected_timing_hdr = (
+        "model_seconds,tool_seconds,user_wait_seconds,active_seconds,timed_calls,output_tokens_per_sec"
+    )
+    assert expected_timing_hdr in res_csv_timing.stdout
+
+    # conversations --sort time ranks longest model time first
+    res_sort_time = runner.invoke(app, ["conversations", "--sort", "time", "--format", "json"])
+    assert res_sort_time.exit_code == 0
+    convs = json.loads(res_sort_time.stdout)
+    assert [c["title"] for c in convs] == ["Slow thinking conv", "Fast conv"]
+    assert convs[0]["model_seconds"] == 60
+    assert convs[0]["tool_seconds"] == 5
+    assert convs[0]["output_tokens_per_sec"] == pytest.approx(20.0)
+
+    # summary panel shows Model time row
+    res_sum = runner.invoke(app, ["summary"], env={"COLUMNS": "140"})
+    assert res_sum.exit_code == 0
+    assert "Model time" in res_sum.stdout
+    assert "1m 5s" in res_sum.stdout

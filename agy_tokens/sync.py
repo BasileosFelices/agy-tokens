@@ -3,7 +3,8 @@
 import os
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from agy_tokens.api import ApiConversationMeta, ConversationApiClient
@@ -28,7 +29,10 @@ from agy_tokens.projects import (
     normalize_fs_path,
     resolve_project_for_workspaces,
 )
+from agy_tokens.time_utils import parse_utc_timestamp
 from agy_tokens.transcript import (
+    MAX_SANE_MODEL_SECONDS,
+    InvocationRecord,
     ParsedTranscript,
     clean_prompt_preview,
     infer_conversation_id,
@@ -98,6 +102,24 @@ def _resolve_single_project(
     return pid, pname, False
 
 
+def _apply_stop_timing(
+    parsed: ParsedTranscript,
+    stop_completed_at: datetime | None,
+) -> tuple[InvocationRecord, ...]:
+    if stop_completed_at is None or not parsed.last_step_is_open_planner or not parsed.invocations:
+        return parsed.invocations
+    last = parsed.invocations[-1]
+    if last.model_seconds is not None:
+        return parsed.invocations
+    try:
+        delta = round((stop_completed_at - parse_utc_timestamp(last.created_at)).total_seconds())
+    except ValueError:
+        return parsed.invocations
+    if 0 <= delta <= MAX_SANE_MODEL_SECONDS:
+        return (*parsed.invocations[:-1], replace(last, model_seconds=delta))
+    return parsed.invocations
+
+
 def sync_single_transcript(
     config: AppConfig,
     *,
@@ -107,6 +129,7 @@ def sync_single_transcript(
     workspace_paths: Sequence[str] = (),
     last_user_input: str | None = None,
     use_api: bool = True,
+    stop_completed_at: datetime | None = None,
 ) -> SyncReport:
     """Sync one `transcript.jsonl` into SQLite (fast path used by the `Stop` hook)."""
     expanded_path = transcript_path.expanduser()
@@ -158,7 +181,8 @@ def sync_single_transcript(
                     last_seen_at=parsed.last_seen_at or (api_meta.update_time if api_meta else None),
                 ),
             )
-            inserted, updated = upsert_invocations(conn, parsed.invocations)
+            invocations = _apply_stop_timing(parsed, stop_completed_at)
+            inserted, updated = upsert_invocations(conn, invocations)
             inherit_subagent_projects(conn)
             upsert_sync_state(
                 conn,

@@ -27,7 +27,9 @@ from agy_tokens.queries import (
     QuotaCycleRow,
     QuotaOverview,
     SummaryData,
+    TimingTotals,
     TokenTotals,
+    sum_timings,
     sum_totals,
 )
 from agy_tokens.time_utils import parse_utc_timestamp, utc_now
@@ -44,6 +46,10 @@ _TINY_USD_THRESHOLD = 0.01
 _THOUSAND_USD_THRESHOLD = 1000.0
 _RATE_MIN_DECIMALS = 2
 _RATE_SUBCENT_EPS = 1e-9
+_HIGH_TPS_THRESHOLD = 100.0
+_TIMING_SECONDS_PER_DAY = 86_400
+_TIMING_SECONDS_PER_HOUR = 3_600
+_TIMING_SECONDS_PER_MINUTE = 60
 
 
 def fmt_tokens(value: int, *, exact: bool = False) -> str:
@@ -136,6 +142,119 @@ def fmt_rate_triple(rate: ModelRate | None) -> str:
     return (
         f"{fmt_rate_usd(rate.input_per_1m)}/{fmt_rate_usd(rate.cache_read_per_1m)}/{fmt_rate_usd(rate.output_per_1m)}"
     )
+
+
+def fmt_active_duration(seconds: int | None, *, has_data: bool = True) -> str:
+    """Format an active duration in seconds as concise `42s`, `3m 12s`, `2h 15m`, or `1d 4h`."""
+    if seconds is None or not has_data:
+        return "—"
+    total = max(int(seconds), 0)
+    if total < _TIMING_SECONDS_PER_MINUTE:
+        return f"{total}s"
+    if total < _TIMING_SECONDS_PER_HOUR:
+        mins, secs = divmod(total, _TIMING_SECONDS_PER_MINUTE)
+        return f"{mins}m {secs}s" if secs > 0 else f"{mins}m"
+    if total < _TIMING_SECONDS_PER_DAY:
+        hours, rem = divmod(total, _TIMING_SECONDS_PER_HOUR)
+        mins = rem // _TIMING_SECONDS_PER_MINUTE
+        return f"{hours}h {mins}m" if mins > 0 else f"{hours}h"
+    days, rem = divmod(total, _TIMING_SECONDS_PER_DAY)
+    hours = rem // _TIMING_SECONDS_PER_HOUR
+    return f"{days}d {hours}h" if hours > 0 else f"{days}d"
+
+
+def fmt_tok_per_sec(tps: float | None) -> Text:
+    """Render output throughput in tokens/sec."""
+    if tps is None:
+        return Text("—", style="dim")
+    label = f"{tps:.0f}/s" if tps >= _HIGH_TPS_THRESHOLD else f"{tps:.1f}/s"
+    return Text(label, style="magenta")
+
+
+def fmt_timed_coverage(timed_calls: int, total_calls: int) -> Text:
+    """Render percentage of invocations with measured model timing."""
+    if total_calls <= 0 or timed_calls <= 0:
+        return Text("—", style="dim")
+    pct = min(max(timed_calls / total_calls * 100.0, 0.0), 100.0)
+    return Text(f"{pct:3.0f}%", style="dim")
+
+
+def _add_timing_columns(table: Table) -> None:
+    table.add_column("Calls", justify="right", style="dim", no_wrap=True)
+    table.add_column("Total", justify="right", no_wrap=True)
+    table.add_column("Model", justify="right", style="bold cyan", no_wrap=True)
+    table.add_column("Tools", justify="right", style="green", no_wrap=True)
+    table.add_column("Wait", justify="right", style="yellow", no_wrap=True)
+    table.add_column("Active", justify="right", style="bold", no_wrap=True)
+    table.add_column("Out/s", justify="right", no_wrap=True)
+    table.add_column("Timed", justify="right", style="dim", no_wrap=True)
+
+
+def _timing_cells(totals: TokenTotals, timing: TimingTotals, *, exact: bool) -> list[str | Text]:
+    has_data = timing.has_timing
+    return [
+        f"{totals.calls:,}",
+        fmt_tokens(totals.total_tokens, exact=exact),
+        fmt_active_duration(timing.model_seconds, has_data=has_data),
+        fmt_active_duration(timing.tool_seconds, has_data=has_data),
+        fmt_active_duration(timing.user_wait_seconds, has_data=has_data),
+        fmt_active_duration(timing.active_seconds, has_data=has_data),
+        fmt_tok_per_sec(timing.output_tokens_per_sec),
+        fmt_timed_coverage(timing.timed_calls, totals.calls),
+    ]
+
+
+def _format_timing_overview_note(timing: TimingTotals, *, total_calls: int) -> str:
+    if not timing.has_timing:
+        return "no timed calls yet (run `agy-tokens sync`)"
+    parts = [f"{fmt_active_duration(timing.tool_seconds)} tools"]
+    if timing.user_wait_seconds > 0:
+        parts.append(f"{fmt_active_duration(timing.user_wait_seconds)} user wait")
+    tps = timing.output_tokens_per_sec
+    if tps is not None:
+        parts.append(f"{tps:.1f} tok/s")
+    if timing.timed_calls < total_calls:
+        parts.append(f"{timing.timed_calls:,}/{total_calls:,} calls timed")
+    return " · ".join(parts)
+
+
+def _add_metric_columns(
+    table: Table,
+    *,
+    cost_detail: bool,
+    timing_detail: bool,
+    include_total_input: bool = True,
+    include_rate: bool = False,
+) -> None:
+    if timing_detail:
+        _add_timing_columns(table)
+    elif cost_detail:
+        _add_cost_columns(table, include_rate=include_rate)
+    else:
+        _add_token_columns(table, include_total_input=include_total_input)
+
+
+def _metric_row_cells(
+    totals: TokenTotals,
+    cost: CostBreakdown,
+    timing: TimingTotals,
+    *,
+    exact: bool,
+    cost_detail: bool,
+    timing_detail: bool,
+    include_total_input: bool = True,
+    rate_label: str | None = None,
+) -> list[str | Text]:
+    if timing_detail:
+        return _timing_cells(totals, timing, exact=exact)
+    if cost_detail:
+        return _cost_cells(totals, cost, exact=exact, rate_label=rate_label)
+    return _token_cells(totals, exact=exact, include_total_input=include_total_input, cost=cost)
+
+
+def _apply_footer_cells(table: Table, offset: int, cells: Sequence[str | Text]) -> None:
+    for idx, val in enumerate(cells):
+        table.columns[offset + idx].footer = val
 
 
 def _print_partial_cost_footnote(console: Console, costs: Sequence[CostBreakdown]) -> None:
@@ -239,6 +358,7 @@ def render_summary(
     title: str,
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
 ) -> None:
     """Render the high-level token overview dashboard."""
     t = data.totals
@@ -269,6 +389,13 @@ def render_summary(
         f"{data.root_conversations:,} convs (+{data.subagents:,} sub)",
         f"{data.distinct_projects} projects · {data.distinct_models} models",
     )
+    tm = data.timing
+    model_time_text = (
+        Text(fmt_active_duration(tm.model_seconds), style="bold cyan" if timing_detail else "cyan")
+        if tm.has_timing
+        else Text("—", style="dim")
+    )
+    overview.add_row("Model time", model_time_text, _format_timing_overview_note(tm, total_calls=t.calls))
     c = data.cost
     if cost_detail and c.has_priced:
         cost_note = f"{fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · {fmt_usd(c.output_usd)} out"
@@ -290,6 +417,7 @@ def render_summary(
             title="Top Models",
             exact=exact,
             cost_detail=cost_detail,
+            timing_detail=timing_detail,
             show_footer=False,
             grand_total_tokens=t.total_tokens,
         )
@@ -300,6 +428,7 @@ def render_summary(
             title="Top Projects",
             exact=exact,
             cost_detail=cost_detail,
+            timing_detail=timing_detail,
             show_footer=False,
         )
 
@@ -312,6 +441,7 @@ def render_days(
     title: str = "Token Usage by Day",
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
 ) -> None:
     """Render daily token usage table."""
     if not rows:
@@ -326,8 +456,12 @@ def render_days(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
+    grand_timing = sum_timings([r.timing for r in rows])
     offset = 3 if by_model else 2
-    if cost_detail:
+    if timing_detail:
+        _add_timing_columns(table)
+        footer_cells = _timing_cells(grand, grand_timing, exact=exact)
+    elif cost_detail:
         _add_cost_columns(table)
         footer_cells = _cost_cells(grand, grand_cost, exact=exact)
     else:
@@ -340,15 +474,17 @@ def render_days(
         lead: list[str | Text] = [r.day, r.weekday]
         if by_model:
             lead.append(escape(r.model or "unknown"))
-        cells = (
-            _cost_cells(r.totals, r.cost, exact=exact)
-            if cost_detail
-            else _token_cells(r.totals, exact=exact, cost=r.cost)
-        )
+        if timing_detail:
+            cells = _timing_cells(r.totals, r.timing, exact=exact)
+        elif cost_detail:
+            cells = _cost_cells(r.totals, r.cost, exact=exact)
+        else:
+            cells = _token_cells(r.totals, exact=exact, cost=r.cost)
         table.add_row(*lead, *cells)
 
     console.print(table)
-    _print_partial_cost_footnote(console, [r.cost for r in rows])
+    if not timing_detail:
+        _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_models(
@@ -358,6 +494,7 @@ def render_models(
     title: str = "Token Usage by Model",
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
     show_footer: bool = True,
     grand_total_tokens: int | None = None,
 ) -> None:
@@ -368,33 +505,43 @@ def render_models(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
+    grand_timing = sum_timings([r.timing for r in rows])
     denom = grand_total_tokens if grand_total_tokens is not None else grand.total_tokens
 
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Model", style="yellow", no_wrap=True, footer="TOTAL")
     table.add_column("Share", justify="right", style="dim", no_wrap=True, footer="100.0%")
-    if cost_detail:
-        _add_cost_columns(table, include_rate=True)
-        if show_footer:
-            for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact, rate_label="")):
-                table.columns[2 + idx].footer = val
-    else:
-        _add_token_columns(table)
-        if show_footer:
-            for idx, val in enumerate(_token_cells(grand, exact=exact, cost=grand_cost)):
-                table.columns[2 + idx].footer = val
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, include_rate=True)
+    if show_footer:
+        _apply_footer_cells(
+            table,
+            2,
+            _metric_row_cells(
+                grand,
+                grand_cost,
+                grand_timing,
+                exact=exact,
+                cost_detail=cost_detail,
+                timing_detail=timing_detail,
+                rate_label="",
+            ),
+        )
 
     for r in rows:
         share = (r.totals.total_tokens / denom * 100.0) if denom > 0 else 0.0
-        cells = (
-            _cost_cells(r.totals, r.cost, exact=exact, rate_label=fmt_rate_triple(r.matched_rate))
-            if cost_detail
-            else _token_cells(r.totals, exact=exact, cost=r.cost)
+        cells = _metric_row_cells(
+            r.totals,
+            r.cost,
+            r.timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+            rate_label=fmt_rate_triple(r.matched_rate),
         )
         table.add_row(escape(r.model), f"{share:4.1f}%", *cells)
 
     console.print(table)
-    if show_footer:
+    if show_footer and not timing_detail:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
@@ -405,6 +552,7 @@ def render_projects(
     title: str = "Token Usage by Project",
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
     show_footer: bool = True,
 ) -> None:
     """Render project token breakdown table."""
@@ -414,6 +562,7 @@ def render_projects(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
+    grand_timing = sum_timings([r.timing for r in rows])
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Project", style="bold blue", no_wrap=True, max_width=24, overflow="ellipsis", footer="TOTAL")
     table.add_column(
@@ -423,28 +572,35 @@ def render_projects(
         no_wrap=True,
         footer=f"{sum(r.root_conversations for r in rows):,}",
     )
-    if cost_detail:
-        _add_cost_columns(table)
-        if show_footer:
-            for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact)):
-                table.columns[2 + idx].footer = val
-    else:
-        _add_token_columns(table)
-        if show_footer:
-            for idx, val in enumerate(_token_cells(grand, exact=exact, cost=grand_cost)):
-                table.columns[2 + idx].footer = val
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail)
+    if show_footer:
+        _apply_footer_cells(
+            table,
+            2,
+            _metric_row_cells(
+                grand,
+                grand_cost,
+                grand_timing,
+                exact=exact,
+                cost_detail=cost_detail,
+                timing_detail=timing_detail,
+            ),
+        )
 
     for r in rows:
         conv_label = f"{r.root_conversations:,}" + (f"+{r.subagents}" if r.subagents else "")
-        cells = (
-            _cost_cells(r.totals, r.cost, exact=exact)
-            if cost_detail
-            else _token_cells(r.totals, exact=exact, cost=r.cost)
+        cells = _metric_row_cells(
+            r.totals,
+            r.cost,
+            r.timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
         )
         table.add_row(escape(r.project_name), conv_label, *cells)
 
     console.print(table)
-    if show_footer:
+    if show_footer and not timing_detail:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
@@ -456,6 +612,7 @@ def render_conversations(
     title: str = "Token Usage by Conversation",
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
     max_title_len: int = 26,
 ) -> None:
     """Render per-conversation token breakdown table."""
@@ -465,19 +622,26 @@ def render_conversations(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
+    grand_timing = sum_timings([r.timing for r in rows])
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=True, pad_edge=False)
     table.add_column("ID", style="dim", no_wrap=True, footer="TOTAL")
     table.add_column("Date", style="dim", no_wrap=True, footer=f"{len(rows)} shown")
     table.add_column("Project", style="blue", no_wrap=True, max_width=14, overflow="ellipsis")
     table.add_column("Conversation", no_wrap=True, max_width=max_title_len, overflow="ellipsis")
-    if cost_detail:
-        _add_cost_columns(table)
-        for idx, val in enumerate(_cost_cells(grand, grand_cost, exact=exact)):
-            table.columns[4 + idx].footer = val
-    else:
-        _add_token_columns(table, include_total_input=False)
-        for idx, val in enumerate(_token_cells(grand, exact=exact, include_total_input=False, cost=grand_cost)):
-            table.columns[4 + idx].footer = val
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, include_total_input=False)
+    _apply_footer_cells(
+        table,
+        4,
+        _metric_row_cells(
+            grand,
+            grand_cost,
+            grand_timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+            include_total_input=False,
+        ),
+    )
 
     for r in rows:
         if r.subagent_count > 0:
@@ -487,15 +651,20 @@ def render_conversations(
         else:
             label = Text(r.title)
         date_only = fmt_local_ts(r.last_seen_at, tz)[:10]
-        cells = (
-            _cost_cells(r.totals, r.cost, exact=exact)
-            if cost_detail
-            else _token_cells(r.totals, exact=exact, include_total_input=False, cost=r.cost)
+        cells = _metric_row_cells(
+            r.totals,
+            r.cost,
+            r.timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+            include_total_input=False,
         )
         table.add_row(r.conversation_id[:8], date_only, escape(r.project_name), label, *cells)
 
     console.print(table)
-    _print_partial_cost_footnote(console, [r.cost for r in rows])
+    if not timing_detail:
+        _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_conversation_detail(
@@ -505,6 +674,7 @@ def render_conversation_detail(
     tz: tzinfo,
     exact: bool = False,
     cost_detail: bool = False,
+    timing_detail: bool = False,
 ) -> None:
     """Render detailed inspection view for a single conversation."""
     t = detail.totals
@@ -537,6 +707,15 @@ def render_conversation_detail(
             f" out  ({t.calls:,} calls; {scope_note})",
         ),
     )
+    tm = detail.timing
+    time_line = Text.assemble(
+        (
+            fmt_active_duration(tm.model_seconds, has_data=tm.has_timing),
+            "bold cyan" if timing_detail and tm.has_timing else ("cyan" if tm.has_timing else "dim"),
+        ),
+        (f"  ({_format_timing_overview_note(tm, total_calls=t.calls)})", "dim"),
+    )
+    meta.add_row("Model time", time_line)
     c = detail.cost
     cost_line = Text.assemble(fmt_cost(c, prefix="~", bold=cost_detail))
     if cost_detail and c.has_priced:
@@ -550,9 +729,23 @@ def render_conversation_detail(
     console.print(Panel(meta, title="Conversation Detail", border_style="blue", expand=False))
 
     if detail.by_model:
-        render_models(console, list(detail.by_model), title="Models Used", exact=exact, cost_detail=cost_detail)
+        render_models(
+            console,
+            list(detail.by_model),
+            title="Models Used",
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+        )
     if detail.by_day:
-        render_days(console, list(detail.by_day), title="Daily Activity", exact=exact, cost_detail=cost_detail)
+        render_days(
+            console,
+            list(detail.by_day),
+            title="Daily Activity",
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+        )
     if detail.subagents:
         render_conversations(
             console,
@@ -561,6 +754,7 @@ def render_conversation_detail(
             title="Subagents",
             exact=exact,
             cost_detail=cost_detail,
+            timing_detail=timing_detail,
         )
 
 

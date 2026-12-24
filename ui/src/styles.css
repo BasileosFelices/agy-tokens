@@ -233,11 +233,11 @@ body {
 /* Flat, borderless metric strip */
 .metric-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(120px, 1fr));
-  gap: 16px 24px;
+  grid-template-columns: repeat(5, minmax(115px, 1fr));
+  gap: 16px 20px;
 }
 
-@media (max-width: 620px) {
+@media (max-width: 720px) {
   .metric-strip {
     grid-template-columns: repeat(2, minmax(120px, 1fr));
   }

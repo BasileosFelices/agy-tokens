@@ -874,3 +874,61 @@ def test_remote_sync_tracks_last_export_and_import_respecting_dry_run(tmp_path: 
     sync_info_b2 = json.loads(res_b2.stdout)["sync"]
     assert sync_info_b2["last_import_target"] == str(empty_dir)
     assert sync_info_b2["last_import_snapshots"] == 0
+
+
+def test_snapshot_roundtrip_preserves_timings_and_accepts_legacy_v1(tmp_path: Path) -> None:
+    db_src = tmp_path / "src.db"
+    db_dst = tmp_path / "dst.db"
+    snap_new = tmp_path / "new.agy-snapshot.json.gz"
+    snap_legacy = tmp_path / "legacy.agy-snapshot.json.gz"
+
+    conn = open_db(db_src)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(conn, ConversationUpsert(conversation_id="conv-t", title="Timed conv"))
+            upsert_invocations(
+                conn,
+                [
+                    InvocationRecord(
+                        conversation_id="conv-t",
+                        step_index=1,
+                        created_at="2026-12-20T10:00:00Z",
+                        step_type="PLANNER_RESPONSE",
+                        model="gemini-4-neon-high",
+                        uncached_input_tokens=500,
+                        cache_read_tokens=2000,
+                        output_tokens=300,
+                        model_seconds=18,
+                        tool_seconds=4,
+                        user_wait_seconds=60,
+                    ),
+                ],
+            )
+    finally:
+        conn.close()
+
+    cfg_src = load_config(db_override=db_src)
+    sync_src = load_sync_config(cfg_src, device_override="dev-src")
+    export_snapshot(cfg_src, sync_src, output_path=snap_new)
+
+    cfg_dst = load_config(db_override=db_dst)
+    sync_dst = load_sync_config(cfg_dst, device_override="dev-dst")
+    merge_snapshots(cfg_dst, sync_dst, sources=[snap_new])
+
+    # Build a legacy v1 snapshot omitting timing fields and merge it over the timed row.
+    raw_doc = json.loads(gzip.decompress(snap_new.read_bytes()).decode("utf-8"))
+    for key in ("model_seconds", "tool_seconds", "user_wait_seconds"):
+        raw_doc["invocations"][0].pop(key, None)
+    snap_legacy.write_bytes(gzip.compress(json.dumps(raw_doc).encode("utf-8")))
+
+    rep = merge_snapshots(cfg_dst, sync_dst, sources=[snap_legacy])
+    assert rep.invocations_updated == 0
+
+    conn_dst = open_db(db_dst, readonly=True)
+    try:
+        row = conn_dst.execute(
+            "SELECT model_seconds, tool_seconds, user_wait_seconds FROM invocations WHERE conversation_id = 'conv-t'",
+        ).fetchone()
+        assert (row["model_seconds"], row["tool_seconds"], row["user_wait_seconds"]) == (18, 4, 60)
+    finally:
+        conn_dst.close()

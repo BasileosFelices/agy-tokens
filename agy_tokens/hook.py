@@ -6,11 +6,13 @@ Always emits `{"decision": "allow"}` on stdout and exits 0 (fail-open).
 
 import json
 import sys
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from agy_tokens.config import load_config
 from agy_tokens.quota import maybe_spawn_quota_refresh, run_background_quota_refresh
 from agy_tokens.sync import sync_single_transcript
+from agy_tokens.time_utils import utc_now
 
 _BRAIN_SURFACE_NAMES = frozenset({"antigravity", "antigravity-cli", "antigravity-ide"})
 
@@ -49,8 +51,9 @@ def _extract_workspaces(payload: dict[str, object]) -> list[str]:
     return []
 
 
-def handle_hook_payload(raw_stdin: str) -> None:
+def handle_hook_payload(raw_stdin: str, *, received_at: datetime | None = None) -> None:
     """Parse hook JSON payload and sync the referenced transcript into SQLite."""
+    stop_completed_at = received_at if received_at is not None else utc_now()
     if not raw_stdin.strip():
         return
     payload = json.loads(raw_stdin)
@@ -70,6 +73,7 @@ def handle_hook_payload(raw_stdin: str) -> None:
         workspace_paths=_extract_workspaces(payload),
         last_user_input=_str_or_none(payload.get("lastUserInput")),
         use_api=True,
+        stop_completed_at=stop_completed_at,
     )
     try:
         maybe_spawn_quota_refresh(config)

@@ -175,3 +175,65 @@ def test_hook_refresh_quota_worker_logs_failure_without_allow_json(
     assert stdout_buf.getvalue() == ""
     assert "quota warning" in stderr_buf.getvalue()
     assert "agy missing" in stderr_buf.getvalue()
+
+
+def test_hook_captures_final_planner_model_seconds_and_caps_sleep_gap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    db_path = tmp_path / "usage.db"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    conv_id = "cccc0000-0000-0000-0000-000000000099"
+    tpath = tmp_path / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-19T15:00:00Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 900,
+                "cache_read_tokens": 4100,
+                "output_tokens": 250,
+            },
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_TOKENS_DISABLE_QUOTA_HOOK", "1")
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    payload = json.dumps(
+        {
+            "hookEventName": "Stop",
+            "conversationId": conv_id,
+            "rootConversationId": conv_id,
+            "transcriptPath": str(tpath),
+        },
+    )
+
+    # Sleep-gap (> 3600s) is ignored rather than recorded.
+    hook.handle_hook_payload(payload, received_at=datetime(2026, 12, 19, 17, 0, 0, tzinfo=UTC))
+    conn = open_db(db_path, readonly=True)
+    try:
+        row = conn.execute("SELECT model_seconds FROM invocations WHERE conversation_id = ?", (conv_id,)).fetchone()
+        assert row["model_seconds"] is None
+    finally:
+        conn.close()
+
+    # Normal 14s completion populates model_seconds.
+    hook.handle_hook_payload(payload, received_at=datetime(2026, 12, 19, 15, 0, 14, tzinfo=UTC))
+    conn = open_db(db_path, readonly=True)
+    try:
+        row = conn.execute("SELECT model_seconds FROM invocations WHERE conversation_id = ?", (conv_id,)).fetchone()
+        assert row["model_seconds"] == 14
+    finally:
+        conn.close()

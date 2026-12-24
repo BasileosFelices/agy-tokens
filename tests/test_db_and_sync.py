@@ -314,3 +314,111 @@ def test_upsert_conversation_does_not_keep_stale_project_name_on_id_change(tmp_p
         assert (row["project_id"], row["project_name"]) == ("proj-b", None)
     finally:
         conn.close()
+
+
+def test_schema_v2_migration_adds_timing_columns_and_clears_sync_state(tmp_path: Path) -> None:
+    import sqlite3  # noqa: PLC0415
+
+    db_path = tmp_path / "legacy-v2.db"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('schema_version', '2');
+        CREATE TABLE projects (
+            project_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+            workspace_paths_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL
+        );
+        CREATE TABLE conversations (
+            conversation_id TEXT PRIMARY KEY, root_conversation_id TEXT NOT NULL,
+            parent_conversation_id TEXT, is_subagent INTEGER NOT NULL DEFAULT 0,
+            project_id TEXT, project_name TEXT, title TEXT, title_source TEXT,
+            workspace_paths_json TEXT NOT NULL DEFAULT '[]', source_app TEXT NOT NULL DEFAULT 'antigravity',
+            transcript_path TEXT, first_seen_at TEXT, last_seen_at TEXT, synced_at TEXT NOT NULL
+        );
+        CREATE TABLE invocations (
+            conversation_id TEXT NOT NULL, step_index INTEGER NOT NULL, created_at TEXT NOT NULL,
+            step_type TEXT NOT NULL, model TEXT NOT NULL, uncached_input_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,
+            PRIMARY KEY (conversation_id, step_index, created_at)
+        );
+        CREATE TABLE sync_state (
+            transcript_path TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
+            file_size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, synced_at TEXT NOT NULL
+        );
+        INSERT INTO conversations VALUES (
+            'c1', 'c1', NULL, 0, NULL, NULL, 'Old', 'transcript', '[]', 'antigravity', NULL,
+            '2026-12-18T10:00:00Z', '2026-12-18T10:00:00Z', '2026-12-18T10:00:00Z'
+        );
+        INSERT INTO invocations VALUES (
+            'c1', 1, '2026-12-18T10:00:00Z', 'PLANNER_RESPONSE', 'gemini-4-neon-high', 100, 200, 50
+        );
+        INSERT INTO sync_state VALUES ('/tmp/t.jsonl', 'c1', 10, 10, '2026-12-18T10:00:00Z');
+        """,
+    )
+    raw.commit()
+    raw.close()
+
+    # Readonly query against unmigrated v2 DB degrades gracefully without crashing.
+    ro = open_db(db_path, readonly=True)
+    try:
+        rows = query_by_model(ro, QueryFilter(tz=UTC))
+        assert len(rows) == 1
+        assert rows[0].timing.timed_calls == 0
+    finally:
+        ro.close()
+
+    # Writable open migrates to v3, preserves existing rows, and invalidates sync_state for backfill.
+    rw = open_db(db_path)
+    try:
+        ver = rw.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()["value"]
+        assert ver == "3"
+        assert rw.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 1
+        assert rw.execute("SELECT COUNT(*) FROM sync_state").fetchone()[0] == 0
+        cols = {row["name"] for row in rw.execute("PRAGMA table_info(invocations)")}
+        assert {"model_seconds", "tool_seconds", "user_wait_seconds"} <= cols
+    finally:
+        rw.close()
+
+
+def test_stop_hook_timing_survives_forced_resync(tmp_path: Path) -> None:
+    from datetime import datetime  # noqa: PLC0415
+
+    cfg = _make_config(tmp_path)
+    conv_id = "cccc1111-1111-1111-1111-111111111111"
+    tpath = _write_transcript(
+        tmp_path / "brain",
+        conv_id,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-19T12:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1000,
+                "cache_read_tokens": 4000,
+                "output_tokens": 500,
+            },
+        ],
+    )
+
+    sync_single_transcript(
+        cfg,
+        transcript_path=tpath,
+        conversation_id=conv_id,
+        use_api=False,
+        stop_completed_at=datetime(2026, 12, 19, 12, 0, 10, tzinfo=UTC),
+    )
+
+    # Re-syncing from disk (where final open step has model_seconds=None) must preserve 10s.
+    res = sync_all(cfg, force=True, use_api=False)
+    assert res.invocations_updated == 0
+
+    conn = open_db(cfg.db_path, readonly=True)
+    try:
+        models = query_by_model(conn, QueryFilter(tz=UTC))
+        assert models[0].timing.model_seconds == 10
+        assert models[0].timing.timed_calls == 1
+        assert models[0].timing.output_tokens_per_sec == pytest.approx(50.0)
+    finally:
+        conn.close()

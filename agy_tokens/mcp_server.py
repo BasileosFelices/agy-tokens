@@ -165,6 +165,7 @@ def _quota_overview_dict(overview: QuotaOverview, *, refresh_warning: str | None
                 ),
                 **c.totals.to_dict(),
                 **c.cost.to_dict(),
+                **c.timing.to_dict(),
             }
             for c in overview.cycles
         ],
@@ -306,7 +307,7 @@ def build_dashboard_payload(
         "pricing_updated": _pricing_update_dict(pricing_update),
         "quota": _quota_overview_dict(quota_overview, refresh_warning=quota_refresh_warning),
         "summary": {
-            "totals": {**t.to_dict(), **summary.cost.to_dict()},
+            "totals": {**t.to_dict(), **summary.cost.to_dict(), **summary.timing.to_dict()},
             "root_conversations": summary.root_conversations,
             "subagents": summary.subagents,
             "distinct_models": summary.distinct_models,
@@ -314,12 +315,16 @@ def build_dashboard_payload(
             "earliest_at": summary.earliest_at,
             "latest_at": summary.latest_at,
         },
-        "days": [{"date": r.day, "weekday": r.weekday, **r.totals.to_dict(), **r.cost.to_dict()} for r in day_rows],
+        "days": [
+            {"date": r.day, "weekday": r.weekday, **r.totals.to_dict(), **r.cost.to_dict(), **r.timing.to_dict()}
+            for r in day_rows
+        ],
         "models": [
             {
                 "model": r.model,
                 **r.totals.to_dict(),
                 **r.cost.to_dict(),
+                **r.timing.to_dict(),
                 "rate": r.matched_rate.to_dict() if r.matched_rate is not None else None,
             }
             for r in model_rows
@@ -332,6 +337,7 @@ def build_dashboard_payload(
                 "subagents": r.subagents,
                 **r.totals.to_dict(),
                 **r.cost.to_dict(),
+                **r.timing.to_dict(),
             }
             for r in project_rows
         ],
@@ -346,6 +352,7 @@ def build_dashboard_payload(
                 "last_seen_at": r.last_seen_at,
                 **r.totals.to_dict(),
                 **r.cost.to_dict(),
+                **r.timing.to_dict(),
             }
             for r in conv_rows
         ],
@@ -394,18 +401,20 @@ def build_conversation_payload(
         "first_seen_at": detail.first_seen_at,
         "last_seen_at": detail.last_seen_at,
         "rollup_subagents": detail.rollup_subagents,
-        "totals": {**t.to_dict(), **detail.cost.to_dict()},
+        "totals": {**t.to_dict(), **detail.cost.to_dict(), **detail.timing.to_dict()},
         "by_model": [
             {
                 "model": m.model,
                 **m.totals.to_dict(),
                 **m.cost.to_dict(),
+                **m.timing.to_dict(),
                 "rate": m.matched_rate.to_dict() if m.matched_rate is not None else None,
             }
             for m in detail.by_model
         ],
         "by_day": [
-            {"date": d.day, "weekday": d.weekday, **d.totals.to_dict(), **d.cost.to_dict()} for d in detail.by_day
+            {"date": d.day, "weekday": d.weekday, **d.totals.to_dict(), **d.cost.to_dict(), **d.timing.to_dict()}
+            for d in detail.by_day
         ],
         "subagents": [
             {
@@ -414,6 +423,7 @@ def build_conversation_payload(
                 "last_seen_at": s.last_seen_at,
                 **s.totals.to_dict(),
                 **s.cost.to_dict(),
+                **s.timing.to_dict(),
             }
             for s in detail.subagents
         ],

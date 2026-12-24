@@ -93,3 +93,162 @@ def test_parse_transcript_handles_planner_checkpoint_null_model_and_bad_lines(tm
     assert second.model == "gemini-4-neon-high"
     assert second.step_type == "CHECKPOINT"
     assert (second.uncached_input_tokens, second.cache_read_tokens, second.output_tokens) == (400, 1100, 90)
+    assert first.model_seconds == 1
+    assert first.tool_seconds == 4
+    assert first.user_wait_seconds == 0
+    assert (second.model_seconds, second.tool_seconds, second.user_wait_seconds) == (None, None, None)
+    assert parsed.last_step_is_open_planner is False
+
+
+def test_parse_transcript_timings_streaming_wait_denied_and_sleep_cap(tmp_path: Path) -> None:
+    conv_id = "22222222-2222-3333-4444-555555555555"
+    tpath = tmp_path / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+
+    lines = [
+        # 1) Streaming multi-tool batch: update_focus emitted at +20s, write_file at +110s, batch completes at +112s
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T10:00:00Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 1000,
+            "cache_read_tokens": 5000,
+            "output_tokens": 4400,
+            "tool_calls": [{"name": "update_focus"}, {"name": "write_file"}],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T10:00:20Z",
+            "content": "Created At: 2026-12-18T11:00:20+01:00\nCompleted At: 2026-12-18T11:01:52+01:00\nOK",
+        },
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T10:01:50Z",
+            "content": "Created At: 2026-12-18T11:01:50+01:00\nCompleted At: 2026-12-18T11:01:52+01:00\nCreated file.",
+        },
+        {"step_index": 4, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-18T10:01:52Z", "content": "note"},
+        # 2) ask_question paired with update_focus -> user_wait_seconds=108, tool_seconds=0
+        {
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T10:01:52Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 6000,
+            "output_tokens": 300,
+            "tool_calls": [{"name": "update_focus"}, {"name": "ask_question"}],
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T10:02:00Z",
+            "content": "Created At: 2026-12-18T11:02:00+01:00\nCompleted At: 2026-12-18T11:03:48+01:00\nOK",
+        },
+        {
+            "step_index": 7,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T10:02:00Z",
+            "content": "Created At: 2026-12-18T11:02:00+01:00\nCompleted At: 2026-12-18T11:03:48+01:00\nA1: Yes",
+        },
+        # 3) User-denied permission error -> user_wait_seconds=96, tool_seconds=0
+        {
+            "step_index": 8,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T10:03:48Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 200,
+            "cache_read_tokens": 6500,
+            "output_tokens": 120,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 9,
+            "type": "GENERIC",
+            "status": "ERROR",
+            "error": 'permission check failed for read_file "/tmp/x": user denied permission for read_file',
+            "created_at": "2026-12-18T10:03:54Z",
+            "content": "Created At: 2026-12-18T11:03:54+01:00\nCompleted At: 2026-12-18T11:05:30+01:00\nError",
+        },
+        # 4) Approved slow read_file stays strictly factual in tool_seconds (no heuristic)
+        {
+            "step_index": 10,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T10:05:30Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 200,
+            "cache_read_tokens": 6700,
+            "output_tokens": 100,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 11,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T10:05:35Z",
+            "content": "Created At: 2026-12-18T11:05:35+01:00\nCompleted At: 2026-12-18T11:06:20+01:00\nShowing binary",
+        },
+        # 5) Sleep-gap > 3600s on model_seconds -> capped to None; negative skew clamped to 0
+        {
+            "step_index": 12,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T10:06:20Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 100,
+            "cache_read_tokens": 7000,
+            "output_tokens": 50,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 13,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-18T12:00:00Z",
+            "content": "Created At: 2026-12-18T13:00:00+01:00\nCompleted At: 2026-12-18T13:00:02+01:00\nOK",
+        },
+        # 6) End of turn before USER_INPUT (no idle leak), followed by open final planner at EOF
+        {
+            "step_index": 14,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T12:00:02Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 100,
+            "cache_read_tokens": 7100,
+            "output_tokens": 80,
+        },
+        {
+            "step_index": 15,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-18T12:30:00Z",
+            "content": "<USER_REQUEST>Next turn</USER_REQUEST>",
+        },
+        {
+            "step_index": 16,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T12:30:01Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 100,
+            "cache_read_tokens": 7200,
+            "output_tokens": 60,
+        },
+    ]
+    tpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    parsed = parse_transcript_file(tpath)
+    assert len(parsed.invocations) == 7
+    assert parsed.last_step_is_open_planner is True
+
+    i1, i2, i3, i4, i5, i6, i7 = parsed.invocations
+    assert (i1.model_seconds, i1.tool_seconds, i1.user_wait_seconds) == (110, 2, 0)
+    assert (i2.model_seconds, i2.tool_seconds, i2.user_wait_seconds) == (8, 0, 108)
+    assert (i3.model_seconds, i3.tool_seconds, i3.user_wait_seconds) == (6, 0, 96)
+    assert (i4.model_seconds, i4.tool_seconds, i4.user_wait_seconds) == (5, 45, 0)
+    assert (i5.model_seconds, i5.tool_seconds, i5.user_wait_seconds) == (None, 2, 0)
+    assert (i6.model_seconds, i6.tool_seconds, i6.user_wait_seconds) == (None, None, None)
+    assert (i7.model_seconds, i7.tool_seconds, i7.user_wait_seconds) == (None, None, None)
