@@ -901,6 +901,7 @@ def test_snapshot_roundtrip_preserves_timings_and_accepts_legacy_v1(tmp_path: Pa
                         model_seconds=18,
                         tool_seconds=4,
                         user_wait_seconds=60,
+                        has_heavy_media=True,
                     ),
                 ],
             )
@@ -915,9 +916,9 @@ def test_snapshot_roundtrip_preserves_timings_and_accepts_legacy_v1(tmp_path: Pa
     sync_dst = load_sync_config(cfg_dst, device_override="dev-dst")
     merge_snapshots(cfg_dst, sync_dst, sources=[snap_new])
 
-    # Build a legacy v1 snapshot omitting timing fields and merge it over the timed row.
+    # Build a legacy v1 snapshot omitting timing & heavy-media fields and merge it over the timed row.
     raw_doc = json.loads(gzip.decompress(snap_new.read_bytes()).decode("utf-8"))
-    for key in ("model_seconds", "tool_seconds", "user_wait_seconds"):
+    for key in ("model_seconds", "tool_seconds", "user_wait_seconds", "has_heavy_media"):
         raw_doc["invocations"][0].pop(key, None)
     snap_legacy.write_bytes(gzip.compress(json.dumps(raw_doc).encode("utf-8")))
 
@@ -927,8 +928,14 @@ def test_snapshot_roundtrip_preserves_timings_and_accepts_legacy_v1(tmp_path: Pa
     conn_dst = open_db(db_dst, readonly=True)
     try:
         row = conn_dst.execute(
-            "SELECT model_seconds, tool_seconds, user_wait_seconds FROM invocations WHERE conversation_id = 'conv-t'",
+            "SELECT model_seconds, tool_seconds, user_wait_seconds, has_heavy_media "
+            "FROM invocations WHERE conversation_id = 'conv-t'",
         ).fetchone()
-        assert (row["model_seconds"], row["tool_seconds"], row["user_wait_seconds"]) == (18, 4, 60)
+        assert (row["model_seconds"], row["tool_seconds"], row["user_wait_seconds"], row["has_heavy_media"]) == (
+            18,
+            4,
+            60,
+            1,
+        )
     finally:
         conn_dst.close()

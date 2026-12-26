@@ -14,8 +14,9 @@ from agy_tokens.projects import NO_PROJECT_ID, ProjectInfo
 from agy_tokens.time_utils import format_utc_iso, parse_utc_timestamp, utc_now_iso
 from agy_tokens.transcript import InvocationRecord
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 _INVOCATION_TIMING_COLUMNS = ("model_seconds", "tool_seconds", "user_wait_seconds")
+_INVOCATION_HEAVY_MEDIA_COL = "has_heavy_media"
 
 QUOTA_RESET_MATCH_TOLERANCE_SECONDS = 60
 QUOTA_SNAPSHOT_MIN_DELTA = 0.0005
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS invocations (
     model_seconds INTEGER,
     tool_seconds INTEGER,
     user_wait_seconds INTEGER,
+    has_heavy_media INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (conversation_id, step_index, created_at),
     FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id)
 );
@@ -264,16 +266,25 @@ def has_invocation_timing_columns(conn: sqlite3.Connection) -> bool:
     return all(col in cols for col in _INVOCATION_TIMING_COLUMNS)
 
 
+def has_heavy_media_column(conn: sqlite3.Connection) -> bool:
+    """Return True when `invocations` has the schema v4 `has_heavy_media` column."""
+    cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(invocations)")}
+    return _INVOCATION_HEAVY_MEDIA_COL in cols
+
+
 def _migrate_schema(conn: sqlite3.Connection) -> None:
     """Apply idempotent in-place schema migrations for existing SQLite databases."""
     existing_cols = {str(row["name"]) for row in conn.execute("PRAGMA table_info(invocations)")}
-    added_timing = False
+    needs_backfill = False
     for col in _INVOCATION_TIMING_COLUMNS:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE invocations ADD COLUMN {col} INTEGER")
-            added_timing = True
-    if added_timing:
-        # Force the next incremental sync to re-parse local transcripts and backfill timings.
+            needs_backfill = True
+    if _INVOCATION_HEAVY_MEDIA_COL not in existing_cols:
+        conn.execute(f"ALTER TABLE invocations ADD COLUMN {_INVOCATION_HEAVY_MEDIA_COL} INTEGER NOT NULL DEFAULT 0")
+        needs_backfill = True
+    if needs_backfill:
+        # Force the next incremental sync to re-parse local transcripts and backfill new fields.
         conn.execute("DELETE FROM sync_state")
 
 
@@ -498,13 +509,13 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
         return (0, 0)
 
     conv_ids = tuple({r.conversation_id for r in records})
-    existing_map: dict[tuple[str, int, str], tuple[int, int, int, str, int | None, int | None, int | None]] = {}
+    existing_map: dict[tuple[str, int, str], tuple[int, int, int, str, int | None, int | None, int | None, int]] = {}
     placeholders = ",".join("?" for _ in conv_ids)
     for row in conn.execute(
         f"""
         SELECT conversation_id, step_index, created_at,
                uncached_input_tokens, cache_read_tokens, output_tokens, model,
-               model_seconds, tool_seconds, user_wait_seconds
+               model_seconds, tool_seconds, user_wait_seconds, has_heavy_media
         FROM invocations
         WHERE conversation_id IN ({placeholders})
         """,  # noqa: S608
@@ -519,15 +530,17 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
             row["model_seconds"],
             row["tool_seconds"],
             row["user_wait_seconds"],
+            int(row["has_heavy_media"] or 0),
         )
 
     inserted = 0
     updated = 0
-    to_write: list[tuple[str, int, str, str, str, int, int, int, int | None, int | None, int | None]] = []
+    to_write: list[tuple[str, int, str, str, str, int, int, int, int | None, int | None, int | None, int]] = []
 
     for rec in records:
         key = (rec.conversation_id, rec.step_index, rec.created_at)
         prev = existing_map.get(key)
+        heavy_int = 1 if rec.has_heavy_media else 0
         if prev is None:
             inserted += 1
             to_write.append(
@@ -543,6 +556,7 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
                     rec.model_seconds,
                     rec.tool_seconds,
                     rec.user_wait_seconds,
+                    heavy_int,
                 ),
             )
             existing_map[key] = (
@@ -553,12 +567,14 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
                 rec.model_seconds,
                 rec.tool_seconds,
                 rec.user_wait_seconds,
+                heavy_int,
             )
         else:
             effective_model = rec.model if rec.model != "unknown" else prev[3]
             effective_model_sec = rec.model_seconds if rec.model_seconds is not None else prev[4]
             effective_tool_sec = rec.tool_seconds if rec.tool_seconds is not None else prev[5]
             effective_wait_sec = rec.user_wait_seconds if rec.user_wait_seconds is not None else prev[6]
+            effective_heavy = max(prev[7], heavy_int)
             candidate = (
                 rec.uncached_input_tokens,
                 rec.cache_read_tokens,
@@ -567,6 +583,7 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
                 effective_model_sec,
                 effective_tool_sec,
                 effective_wait_sec,
+                effective_heavy,
             )
             if candidate != prev:
                 updated += 1
@@ -583,6 +600,7 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
                         effective_model_sec,
                         effective_tool_sec,
                         effective_wait_sec,
+                        effective_heavy,
                     ),
                 )
                 existing_map[key] = candidate
@@ -593,8 +611,8 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
             INSERT INTO invocations (
                 conversation_id, step_index, created_at, step_type, model,
                 uncached_input_tokens, cache_read_tokens, output_tokens,
-                model_seconds, tool_seconds, user_wait_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                model_seconds, tool_seconds, user_wait_seconds, has_heavy_media
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conversation_id, step_index, created_at) DO UPDATE SET
                 step_type = excluded.step_type,
                 model = excluded.model,
@@ -603,7 +621,8 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
                 output_tokens = excluded.output_tokens,
                 model_seconds = COALESCE(excluded.model_seconds, invocations.model_seconds),
                 tool_seconds = COALESCE(excluded.tool_seconds, invocations.tool_seconds),
-                user_wait_seconds = COALESCE(excluded.user_wait_seconds, invocations.user_wait_seconds)
+                user_wait_seconds = COALESCE(excluded.user_wait_seconds, invocations.user_wait_seconds),
+                has_heavy_media = MAX(invocations.has_heavy_media, excluded.has_heavy_media)
             """,
             to_write,
         )

@@ -149,6 +149,8 @@ def _resolve_filter(
     project: str | None,
     model: str | None,
     tz_name: str | None,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
 ) -> QueryFilter:
     tz = resolve_timezone(tz_name or config.timezone_name)
     if days is not None and since is not None:
@@ -165,7 +167,15 @@ def _resolve_filter(
     else:
         since_date = None
 
-    return QueryFilter(tz=tz, since=since_date, until=until_date, project=project, model=model)
+    return QueryFilter(
+        tz=tz,
+        since=since_date,
+        until=until_date,
+        project=project,
+        model=model,
+        include_heavy_media_speed=include_heavy_media_speed,
+        include_short_calls_speed=include_short_calls_speed,
+    )
 
 
 def _open_for_query(config: AppConfig, *, do_sync: bool) -> sqlite3.Connection:
@@ -229,6 +239,20 @@ def summary(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Show overall token usage totals with top models and projects."""
@@ -239,7 +263,17 @@ def summary(
         _validate_detail_flags(costs=costs, timing=timing)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
-        flt = _resolve_filter(cfg, days=days, since=since, until=until, project=project, model=model, tz_name=tz)
+        flt = _resolve_filter(
+            cfg,
+            days=days,
+            since=since,
+            until=until,
+            project=project,
+            model=model,
+            tz_name=tz,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
+        )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             data = query_summary(conn, flt, pricing=pricing)
@@ -319,6 +353,20 @@ def days(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by local calendar day."""
@@ -338,6 +386,8 @@ def days(
             project=project,
             model=model,
             tz_name=tz,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -427,6 +477,20 @@ def models(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by model."""
@@ -443,6 +507,8 @@ def models(
             project=project,
             model=model,
             tz_name=tz,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -533,6 +599,20 @@ def projects(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage grouped by Antigravity project."""
@@ -549,6 +629,8 @@ def projects(
             project=project,
             model=model,
             tz_name=tz,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -656,6 +738,20 @@ def conversations(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
 ) -> None:
     """Show token usage per conversation (with optional subagent roll-up)."""
@@ -674,6 +770,8 @@ def conversations(
             project=project,
             model=model,
             tz_name=tz,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -786,6 +884,20 @@ def show(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    include_heavy_media_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-heavy-media-speed",
+            help="Include video/audio heavy-media calls when computing Out/s speed.",
+        ),
+    ] = False,
+    include_short_calls_speed: Annotated[
+        bool,
+        typer.Option(
+            "--include-short-calls-speed",
+            help="Include short (<500 output token) calls when computing Out/s speed.",
+        ),
+    ] = False,
     fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
 ) -> None:
     """Inspect model, daily, and subagent token breakdown for one conversation."""
@@ -805,6 +917,8 @@ def show(
                 tz=tz_info,
                 rollup_subagents=rollup,
                 pricing=pricing,
+                include_heavy_media_speed=include_heavy_media_speed,
+                include_short_calls_speed=include_short_calls_speed,
             )
         finally:
             conn.close()

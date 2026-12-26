@@ -14,6 +14,7 @@ from agy_tokens.db import (
     QUOTA_EXHAUSTED_EPS,
     QuotaPollStatus,
     RemoteSyncStatus,
+    has_heavy_media_column,
     has_invocation_timing_columns,
     load_quota_poll_status,
     load_remote_sync_status,
@@ -27,6 +28,7 @@ from agy_tokens.time_utils import local_date_bounds_to_utc, parse_utc_timestamp,
 UNKNOWN_PROJECT_ID = "__unknown__"
 UNKNOWN_PROJECT_NAME = "(unknown)"
 _MIN_USED_FRACTION_FOR_ESTIMATE = 0.05
+MIN_OUTPUT_TOKENS_FOR_SPEED = 500
 
 SortOrder = Literal["total", "recent", "output", "uncached", "time"]
 QuotaWindowFilter = Literal["weekly", "5h", "all"]
@@ -70,13 +72,17 @@ class TokenTotals:
 
 @dataclass(frozen=True, slots=True)
 class TimingTotals:
-    """Aggregated model, tool, and mid-turn user-wait durations with derived output throughput."""
+    """Aggregated model, tool, and mid-turn user-wait durations with cleaned output throughput."""
 
     model_seconds: int = 0
     tool_seconds: int = 0
     user_wait_seconds: int = 0
     timed_calls: int = 0
     timed_output_tokens: int = 0
+    speed_model_seconds: int = 0
+    speed_output_tokens: int = 0
+    speed_excluded_heavy_media_calls: int = 0
+    speed_excluded_short_calls: int = 0
 
     @property
     def active_seconds(self) -> int:
@@ -88,7 +94,7 @@ class TimingTotals:
 
     @property
     def output_tokens_per_sec(self) -> float | None:
-        return (self.timed_output_tokens / self.model_seconds) if self.model_seconds > 0 else None
+        return (self.speed_output_tokens / self.speed_model_seconds) if self.speed_model_seconds > 0 else None
 
     def to_dict(self) -> dict[str, int | float | None]:
         tps = self.output_tokens_per_sec
@@ -99,6 +105,10 @@ class TimingTotals:
             "active_seconds": self.active_seconds,
             "timed_calls": self.timed_calls,
             "timed_output_tokens": self.timed_output_tokens,
+            "speed_model_seconds": self.speed_model_seconds,
+            "speed_output_tokens": self.speed_output_tokens,
+            "speed_excluded_heavy_media_calls": self.speed_excluded_heavy_media_calls,
+            "speed_excluded_short_calls": self.speed_excluded_short_calls,
             "output_tokens_per_sec": round(tps, 1) if tps is not None else None,
         }
 
@@ -114,6 +124,8 @@ class QueryFilter:
     project_id: str | None = None
     model: str | None = None
     exact_match: bool = False
+    include_heavy_media_speed: bool = False
+    include_short_calls_speed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,25 +361,65 @@ def _build_where(flt: QueryFilter) -> tuple[str, list[object]]:
     return where_sql, params
 
 
-def _timing_agg_sql(conn: sqlite3.Connection, alias: str = "i") -> str:
+def _timing_agg_sql(
+    conn: sqlite3.Connection,
+    alias: str = "i",
+    *,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
+) -> str:
     if not has_invocation_timing_columns(conn):
         return (
-            "0 AS model_seconds, 0 AS tool_seconds, 0 AS user_wait_seconds, 0 AS timed_calls, 0 AS timed_output_tokens"
+            "0 AS model_seconds, 0 AS tool_seconds, 0 AS user_wait_seconds, "
+            "0 AS timed_calls, 0 AS timed_output_tokens, "
+            "0 AS speed_model_seconds, 0 AS speed_output_tokens, "
+            "0 AS speed_excluded_heavy_media_calls, 0 AS speed_excluded_short_calls"
         )
+    heavy_expr = f"{alias}.has_heavy_media" if has_heavy_media_column(conn) else "0"
+    speed_conds = [f"{alias}.model_seconds > 0"]
+    if not include_heavy_media_speed:
+        speed_conds.append(f"{heavy_expr} = 0")
+    if not include_short_calls_speed:
+        speed_conds.append(f"{alias}.output_tokens >= {MIN_OUTPUT_TOKENS_FOR_SPEED}")
+    speed_cond = " AND ".join(speed_conds)
+
+    excl_heavy_expr = (
+        "0"
+        if include_heavy_media_speed
+        else f"COALESCE(SUM(CASE WHEN {alias}.model_seconds > 0 AND {heavy_expr} != 0 THEN 1 ELSE 0 END), 0)"
+    )
+    if include_short_calls_speed:
+        excl_short_expr = "0"
+    elif include_heavy_media_speed:
+        excl_short_expr = (
+            f"COALESCE(SUM(CASE WHEN {alias}.model_seconds > 0 "
+            f"AND {alias}.output_tokens < {MIN_OUTPUT_TOKENS_FOR_SPEED} THEN 1 ELSE 0 END), 0)"
+        )
+    else:
+        excl_short_expr = (
+            f"COALESCE(SUM(CASE WHEN {alias}.model_seconds > 0 AND {heavy_expr} = 0 "
+            f"AND {alias}.output_tokens < {MIN_OUTPUT_TOKENS_FOR_SPEED} THEN 1 ELSE 0 END), 0)"
+        )
+
     return (
         f"COALESCE(SUM({alias}.model_seconds), 0) AS model_seconds, "
         f"COALESCE(SUM({alias}.tool_seconds), 0) AS tool_seconds, "
         f"COALESCE(SUM({alias}.user_wait_seconds), 0) AS user_wait_seconds, "
         f"COUNT({alias}.model_seconds) AS timed_calls, "
         f"COALESCE(SUM(CASE WHEN {alias}.model_seconds > 0 THEN {alias}.output_tokens ELSE 0 END), 0) "
-        f"AS timed_output_tokens"
+        f"AS timed_output_tokens, "
+        f"COALESCE(SUM(CASE WHEN {speed_cond} THEN {alias}.model_seconds ELSE 0 END), 0) AS speed_model_seconds, "
+        f"COALESCE(SUM(CASE WHEN {speed_cond} THEN {alias}.output_tokens ELSE 0 END), 0) AS speed_output_tokens, "
+        f"{excl_heavy_expr} AS speed_excluded_heavy_media_calls, "
+        f"{excl_short_expr} AS speed_excluded_short_calls"
     )
 
 
 def _timing_row_sql(conn: sqlite3.Connection, alias: str = "i") -> str:
+    heavy_expr = f"{alias}.has_heavy_media" if has_heavy_media_column(conn) else "0 AS has_heavy_media"
     if not has_invocation_timing_columns(conn):
-        return "NULL AS model_seconds, NULL AS tool_seconds, NULL AS user_wait_seconds"
-    return f"{alias}.model_seconds, {alias}.tool_seconds, {alias}.user_wait_seconds"
+        return f"NULL AS model_seconds, NULL AS tool_seconds, NULL AS user_wait_seconds, {heavy_expr}"
+    return f"{alias}.model_seconds, {alias}.tool_seconds, {alias}.user_wait_seconds, {heavy_expr}"
 
 
 def _timing_from_row(row: sqlite3.Row) -> TimingTotals:
@@ -377,19 +429,42 @@ def _timing_from_row(row: sqlite3.Row) -> TimingTotals:
         user_wait_seconds=int(row["user_wait_seconds"] or 0),
         timed_calls=int(row["timed_calls"] or 0),
         timed_output_tokens=int(row["timed_output_tokens"] or 0),
+        speed_model_seconds=int(row["speed_model_seconds"] or 0),
+        speed_output_tokens=int(row["speed_output_tokens"] or 0),
+        speed_excluded_heavy_media_calls=int(row["speed_excluded_heavy_media_calls"] or 0),
+        speed_excluded_short_calls=int(row["speed_excluded_short_calls"] or 0),
     )
 
 
-def _accumulate_timing_row(acc: list[int], row: sqlite3.Row, *, output: int) -> None:
+def _new_timing_acc() -> list[int]:
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+
+def _accumulate_timing_row(
+    acc: list[int],
+    row: sqlite3.Row,
+    *,
+    output: int,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
+) -> None:
     m_sec = row["model_seconds"]
     t_sec = row["tool_seconds"]
     w_sec = row["user_wait_seconds"]
+    is_heavy = bool(row["has_heavy_media"])
     if m_sec is not None:
         m_val = int(m_sec)
         acc[0] += m_val
         acc[3] += 1
         if m_val > 0:
             acc[4] += output
+            if not include_heavy_media_speed and is_heavy:
+                acc[7] += 1
+            elif not include_short_calls_speed and output < MIN_OUTPUT_TOKENS_FOR_SPEED:
+                acc[8] += 1
+            else:
+                acc[5] += m_val
+                acc[6] += output
     if t_sec is not None:
         acc[1] += int(t_sec)
     if w_sec is not None:
@@ -403,6 +478,10 @@ def _timing_from_acc(acc: list[int]) -> TimingTotals:
         user_wait_seconds=acc[2],
         timed_calls=acc[3],
         timed_output_tokens=acc[4],
+        speed_model_seconds=acc[5],
+        speed_output_tokens=acc[6],
+        speed_excluded_heavy_media_calls=acc[7],
+        speed_excluded_short_calls=acc[8],
     )
 
 
@@ -414,6 +493,10 @@ def sum_timings(items: Sequence[TimingTotals]) -> TimingTotals:
         user_wait_seconds=sum(t.user_wait_seconds for t in items),
         timed_calls=sum(t.timed_calls for t in items),
         timed_output_tokens=sum(t.timed_output_tokens for t in items),
+        speed_model_seconds=sum(t.speed_model_seconds for t in items),
+        speed_output_tokens=sum(t.speed_output_tokens for t in items),
+        speed_excluded_heavy_media_calls=sum(t.speed_excluded_heavy_media_calls for t in items),
+        speed_excluded_short_calls=sum(t.speed_excluded_short_calls for t in items),
     )
 
 
@@ -494,7 +577,7 @@ def query_by_day(
             buckets[key] = [1, uncached, cached, output]
             c_acc = [0.0, 0.0, 0.0, 0.0, 0.0]
             cost_buckets[key] = c_acc
-            t_acc = [0, 0, 0, 0, 0]
+            t_acc = _new_timing_acc()
             timing_buckets[key] = t_acc
         else:
             acc[0] += 1
@@ -507,7 +590,13 @@ def query_by_day(
             c_acc,
             catalog.estimate_tokens(model_str, calls=1, uncached_input=uncached, cache_read=cached, output=output),
         )
-        _accumulate_timing_row(t_acc, row, output=output)
+        _accumulate_timing_row(
+            t_acc,
+            row,
+            output=output,
+            include_heavy_media_speed=flt.include_heavy_media_speed,
+            include_short_calls_speed=flt.include_short_calls_speed,
+        )
 
     rows: list[DayRow] = []
     for (local_day, model_name), acc in sorted(
@@ -536,7 +625,12 @@ def query_by_model(
     """Aggregate token usage, estimated API cost, and timing grouped by model, sorted by total tokens descending."""
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=flt.include_heavy_media_speed,
+        include_short_calls_speed=flt.include_short_calls_speed,
+    )
     sql = f"""
         SELECT i.model AS model,
                COUNT(*) AS calls,
@@ -586,7 +680,12 @@ def query_by_project(
     where_sql, params = _build_where(flt)
     pid_expr = effective_project_id_expr("c")
     pname_expr = effective_project_name_expr("c", "p")
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=flt.include_heavy_media_speed,
+        include_short_calls_speed=flt.include_short_calls_speed,
+    )
     sql = f"""
         SELECT {pid_expr} AS project_id,
                {pname_expr} AS project_name,
@@ -668,7 +767,12 @@ def query_by_conversation(
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
     has_timings = has_invocation_timing_columns(conn)
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=flt.include_heavy_media_speed,
+        include_short_calls_speed=flt.include_short_calls_speed,
+    )
 
     order_expr = {
         "total": "(SUM(i.uncached_input_tokens) + SUM(i.cache_read_tokens) + SUM(i.output_tokens)) DESC",
@@ -807,7 +911,12 @@ def query_summary(
     catalog = _effective_pricing(pricing)
     where_sql, params = _build_where(flt)
     pid_expr = effective_project_id_expr("c")
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=flt.include_heavy_media_speed,
+        include_short_calls_speed=flt.include_short_calls_speed,
+    )
     sql = f"""
         SELECT COUNT(*) AS calls,
                COALESCE(SUM(i.uncached_input_tokens), 0) AS uncached_input,
@@ -856,8 +965,15 @@ def _query_subagent_rows(
     conv_id: str,
     project_name: str,
     catalog: PricingCatalog,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
 ) -> list[ConversationRow]:
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=include_heavy_media_speed,
+        include_short_calls_speed=include_short_calls_speed,
+    )
     raw_subs = conn.execute(
         f"""
         SELECT c.conversation_id, c.root_conversation_id,
@@ -935,6 +1051,8 @@ def query_conversation_detail(
     tz: tzinfo,
     rollup_subagents: bool = True,
     pricing: PricingCatalog | None = None,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
 ) -> ConversationDetail:
     """Return full token and cost breakdown for a conversation matched by exact ID or unambiguous prefix."""
     catalog = _effective_pricing(pricing)
@@ -978,7 +1096,12 @@ def query_conversation_detail(
     scope_clause = "c.root_conversation_id = ?" if include_children else "c.conversation_id = ?"
     scope_param = root_id if include_children else conv_id
 
-    timing_agg = _timing_agg_sql(conn, "i")
+    timing_agg = _timing_agg_sql(
+        conn,
+        "i",
+        include_heavy_media_speed=include_heavy_media_speed,
+        include_short_calls_speed=include_short_calls_speed,
+    )
     timing_cols = _timing_row_sql(conn, "i")
 
     total_row = conn.execute(
@@ -1067,8 +1190,14 @@ def query_conversation_detail(
                 output=output,
             ),
         )
-        t_acc = day_timing_buckets.setdefault(local_day, [0, 0, 0, 0, 0])
-        _accumulate_timing_row(t_acc, r, output=output)
+        t_acc = day_timing_buckets.setdefault(local_day, _new_timing_acc())
+        _accumulate_timing_row(
+            t_acc,
+            r,
+            output=output,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
+        )
 
     day_rows = [
         DayRow(
@@ -1089,6 +1218,8 @@ def query_conversation_detail(
             conv_id=conv_id,
             project_name=str(target["project_name"]),
             catalog=catalog,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
         if include_children
         else []
@@ -1366,7 +1497,7 @@ def _aggregate_cycle_usage(
     pricing: PricingCatalog,
 ) -> tuple[TokenTotals, CostBreakdown, TimingTotals, int]:
     by_model: dict[str, list[int]] = {}
-    timing_acc = [0, 0, 0, 0, 0]
+    timing_acc = _new_timing_acc()
     unattributed = 0
     for inv in rows:
         ts = str(inv["created_at"])

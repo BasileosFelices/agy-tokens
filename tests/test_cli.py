@@ -386,3 +386,127 @@ def test_cli_timing_flag_sort_and_csv_json(tmp_path: Path, monkeypatch: pytest.M
     assert res_sum.exit_code == 0
     assert "Model time" in res_sum.stdout
     assert "1m 5s" in res_sum.stdout
+
+
+def test_cli_speed_excludes_heavy_media_and_short_calls_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "usage.db"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True)
+
+    # 3 calls in one transcript:
+    # 1) Normal call (out=1000, model=10s -> 100 tok/s) — INCLUDED
+    # 2) Short call  (out=100,  model=10s -> 10 tok/s)  — EXCLUDED by default (<500 out)
+    # 3) Heavy media (video/mp4, out=1000, model=100s -> 10 tok/s) — EXCLUDED by default
+    conv_id = "cccc0000-0000-0000-0000-000000000003"
+    tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    lines = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:00Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 1000,
+            "cache_read_tokens": 0,
+            "output_tokens": 1000,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:00:10Z",
+            "content": "Created At: 2026-12-20T10:00:10Z\nCompleted At: 2026-12-20T10:00:11Z\nOK",
+        },
+        {
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:11Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 1000,
+            "output_tokens": 100,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:00:21Z",
+            "content": "Created At: 2026-12-20T10:00:21Z\nCompleted At: 2026-12-20T10:00:22Z\nOK",
+            "media": [{"mime_type": "video/mp4", "uri": "file:///tmp/demo.mp4"}],
+        },
+        {
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:22Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 2000,
+            "output_tokens": 1000,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:02:02Z",
+            "content": "Created At: 2026-12-20T10:02:02Z\nCompleted At: 2026-12-20T10:02:03Z\nOK",
+        },
+    ]
+    tpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_dir))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_HOOKS_FILE", str(tmp_path / "hooks.json"))
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    assert runner.invoke(app, ["sync", "--no-api", "--no-quota"]).exit_code == 0
+
+    # Default: totals include all 120s & 2100 out, while Out/s uses only call #1 (1000 / 10 = 100.0)
+    res_clean = runner.invoke(app, ["models", "--format", "json"])
+    assert res_clean.exit_code == 0
+    m = json.loads(res_clean.stdout)[0]
+    assert m["model_seconds"] == 120
+    assert m["output"] == 2100
+    assert m["output_tokens_per_sec"] == pytest.approx(100.0)
+    assert m["speed_excluded_heavy_media_calls"] == 1
+    assert m["speed_excluded_short_calls"] == 1
+
+    # Timing table footnote mentions both exclusions
+    res_tbl = runner.invoke(app, ["models", "-t"], env={"COLUMNS": "140"})
+    assert res_tbl.exit_code == 0
+    assert "Out/s excludes 1 heavy-media (video/audio) and 1 short (<500 out) call(s)." in res_tbl.stdout
+
+    # --include-short-calls-speed includes call #2: (1000 + 100) / (10 + 10) = 55.0
+    res_short = runner.invoke(app, ["models", "--include-short-calls-speed", "--format", "json"])
+    assert res_short.exit_code == 0
+    m_short = json.loads(res_short.stdout)[0]
+    assert m_short["output_tokens_per_sec"] == pytest.approx(55.0)
+    assert m_short["speed_excluded_heavy_media_calls"] == 1
+    assert m_short["speed_excluded_short_calls"] == 0
+
+    # --include-heavy-media-speed includes call #3: (1000 + 1000) / (10 + 100) = 18.2
+    res_heavy = runner.invoke(app, ["models", "--include-heavy-media-speed", "--format", "json"])
+    assert res_heavy.exit_code == 0
+    m_heavy = json.loads(res_heavy.stdout)[0]
+    assert m_heavy["output_tokens_per_sec"] == pytest.approx(18.2)
+    assert m_heavy["speed_excluded_heavy_media_calls"] == 0
+    assert m_heavy["speed_excluded_short_calls"] == 1
+
+    # Both flags together include all 3 calls: 2100 / 120 = 17.5
+    res_all = runner.invoke(
+        app,
+        ["models", "--include-heavy-media-speed", "--include-short-calls-speed", "--format", "json"],
+    )
+    assert res_all.exit_code == 0
+    m_all = json.loads(res_all.stdout)[0]
+    assert m_all["output_tokens_per_sec"] == pytest.approx(17.5)
+    assert m_all["speed_excluded_heavy_media_calls"] == 0
+    assert m_all["speed_excluded_short_calls"] == 0

@@ -19,6 +19,7 @@ _COMPLETED_AT_RE = re.compile(r"Completed At:\s*(\S+)")
 _TOKEN_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 _CONTINUATION_STEP_TYPES = frozenset({"PLANNER_RESPONSE", "SYSTEM_MESSAGE", "ERROR_MESSAGE", "CHECKPOINT"})
 _USER_WAIT_TOOL_NAMES = frozenset({"ask_question"})
+_HEAVY_MEDIA_MIME_PREFIXES = ("video/", "audio/")
 _MIN_BRAIN_PATH_PARTS = 4
 
 MAX_SANE_MODEL_SECONDS = 1200
@@ -40,6 +41,7 @@ class InvocationRecord:
     model_seconds: int | None = None
     tool_seconds: int | None = None
     user_wait_seconds: int | None = None
+    has_heavy_media: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +71,7 @@ class _RawStep:
     tool_names: tuple[str, ...]
     completed_at_dt: datetime | None
     is_user_denied: bool
+    has_heavy_media: bool
 
 
 def clean_prompt_preview(raw_text: str, *, max_len: int = 120) -> str | None:
@@ -135,6 +138,17 @@ def _is_user_denied_step(obj: dict[str, object]) -> bool:
         return False
     err = obj.get("error")
     return isinstance(err, str) and "user denied permission" in err.lower()
+
+
+def _step_has_heavy_media(raw_media: object) -> bool:
+    items = raw_media if isinstance(raw_media, list) else ([raw_media] if isinstance(raw_media, dict) else [])
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mime = item.get("mime_type") or item.get("mimeType")
+        if isinstance(mime, str) and mime.strip().lower().startswith(_HEAVY_MEDIA_MIME_PREFIXES):
+            return True
+    return False
 
 
 def _merge_interval_seconds(intervals: list[tuple[datetime, datetime]]) -> int:
@@ -290,6 +304,7 @@ def _read_raw_steps(
                     tool_names=_extract_tool_names(obj.get("tool_calls")) if step_type == "PLANNER_RESPONSE" else (),
                     completed_at_dt=_parse_completed_at(obj.get("content")) if step_type == "GENERIC" else None,
                     is_user_denied=_is_user_denied_step(obj) if step_type == "GENERIC" else False,
+                    has_heavy_media=_step_has_heavy_media(obj.get("media")),
                 ),
             )
     return raw_steps, first_prompt, first_seen, last_seen, bad_lines
@@ -304,9 +319,12 @@ def parse_transcript_file(transcript_path: Path, *, conversation_id: str | None 
 
     invocations: list[InvocationRecord] = []
     last_step_is_open_planner = False
+    seen_heavy_media = False
     num_steps = len(raw_steps)
 
     for idx, step in enumerate(raw_steps):
+        if step.has_heavy_media:
+            seen_heavy_media = True
         if not step.has_tokens:
             continue
 
@@ -334,6 +352,7 @@ def parse_transcript_file(transcript_path: Path, *, conversation_id: str | None 
                 model_seconds=model_sec,
                 tool_seconds=tool_sec,
                 user_wait_seconds=user_wait_sec,
+                has_heavy_media=seen_heavy_media,
             ),
         )
 

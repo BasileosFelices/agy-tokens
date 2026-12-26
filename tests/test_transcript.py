@@ -252,3 +252,65 @@ def test_parse_transcript_timings_streaming_wait_denied_and_sleep_cap(tmp_path: 
     assert (i5.model_seconds, i5.tool_seconds, i5.user_wait_seconds) == (None, 2, 0)
     assert (i6.model_seconds, i6.tool_seconds, i6.user_wait_seconds) == (None, None, None)
     assert (i7.model_seconds, i7.tool_seconds, i7.user_wait_seconds) == (None, None, None)
+
+
+def test_parse_transcript_flags_only_video_and_audio_as_heavy_media(tmp_path: Path) -> None:
+    conv_id = "33333333-2222-3333-4444-555555555555"
+    tpath = tmp_path / "antigravity" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+
+    lines = [
+        # Step 1: PDF & image stay normal (has_heavy_media=False)
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-20T10:00:00Z",
+            "content": "<USER_REQUEST>Review PDF</USER_REQUEST>",
+            "media": [
+                {"mime_type": "application/pdf", "uri": "file:///tmp/a.pdf"},
+                {"mime_type": "image/png", "uri": "file:///tmp/b.png"},
+            ],
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:01Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 0,
+            "output_tokens": 600,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        # Step 2: tool returns a video/mp4 attachment -> subsequent planner steps have heavy media
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:00:06Z",
+            "content": "Created At: 2026-12-20T11:00:06+01:00\nCompleted At: 2026-12-20T11:00:07+01:00\nOK",
+            "media": [{"mime_type": "video/mp4", "uri": "file:///tmp/clip.mp4"}],
+        },
+        {
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:07Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 1000,
+            "cache_read_tokens": 500,
+            "output_tokens": 700,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:02:07Z",
+            "content": "Created At: 2026-12-20T11:02:07+01:00\nCompleted At: 2026-12-20T11:02:08+01:00\nOK",
+        },
+    ]
+    tpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    parsed = parse_transcript_file(tpath)
+    assert len(parsed.invocations) == 2
+    assert parsed.invocations[0].has_heavy_media is False
+    assert parsed.invocations[1].has_heavy_media is True

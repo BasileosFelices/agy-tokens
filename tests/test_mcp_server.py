@@ -243,9 +243,10 @@ def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: py
     conn = open_db(db_path)
     try:
         with write_transaction(conn):
-            for cid, title, msec, tsec, wsec, out_toks in (
-                ("c-fast", "Fast", 5, 2, 0, 100),
-                ("c-slow", "Slow", 40, 10, 30, 800),
+            for cid, title, msec, tsec, wsec, out_toks, heavy in (
+                ("c-fast", "Fast", 10, 2, 0, 100, False),
+                ("c-slow", "Slow", 40, 10, 30, 800, False),
+                ("c-video", "Video", 100, 1, 0, 1000, True),
             ):
                 upsert_conversation(conn, ConversationUpsert(conversation_id=cid, title=title))
                 upsert_invocations(
@@ -263,6 +264,7 @@ def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: py
                             model_seconds=msec,
                             tool_seconds=tsec,
                             user_wait_seconds=wsec,
+                            has_heavy_media=heavy,
                         ),
                     ],
                 )
@@ -273,12 +275,15 @@ def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: py
     assert not res.is_error
     assert res.structured_content is not None
     sc = res.structured_content
-    assert sc["summary"]["totals"]["model_seconds"] == 45
-    assert sc["summary"]["totals"]["tool_seconds"] == 12
+    assert sc["summary"]["totals"]["model_seconds"] == 150
+    assert sc["summary"]["totals"]["tool_seconds"] == 13
     assert sc["summary"]["totals"]["user_wait_seconds"] == 30
-    assert sc["summary"]["totals"]["timed_calls"] == 2
+    assert sc["summary"]["totals"]["timed_calls"] == 3
+    # Cleaned speed excludes c-fast (<500 out) and c-video (heavy media) -> 800 / 40 = 20.0
     assert sc["summary"]["totals"]["output_tokens_per_sec"] == pytest.approx(20.0)
-    assert [c["conversation_id"] for c in sc["conversations"]] == ["c-slow", "c-fast"]
+    assert sc["summary"]["totals"]["speed_excluded_heavy_media_calls"] == 1
+    assert sc["summary"]["totals"]["speed_excluded_short_calls"] == 1
+    assert [c["conversation_id"] for c in sc["conversations"]] == ["c-video", "c-slow", "c-fast"]
 
     detail = query_usage(view="conversation", conversation_id="c-slow")
     assert not detail.is_error

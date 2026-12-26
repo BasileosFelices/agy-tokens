@@ -228,6 +228,8 @@ def build_dashboard_payload(
     sync_first: bool = True,
     refresh_pricing: bool = False,
     refresh_quota: bool = False,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Query SQLite and assemble structured payload + plain-text fallback for the dashboard."""
     sync_report: SyncReport | None = None
@@ -258,6 +260,8 @@ def build_dashboard_payload(
         project_id=project_id.strip() if project_id and project_id.strip() else None,
         model=model.strip() if model and model.strip() else None,
         exact_match=True,
+        include_heavy_media_speed=include_heavy_media_speed,
+        include_short_calls_speed=include_short_calls_speed,
     )
 
     conn = open_db(config.db_path, readonly=True)
@@ -367,6 +371,8 @@ def build_conversation_payload(
     *,
     conversation_id: str,
     rollup: bool = True,
+    include_heavy_media_speed: bool = False,
+    include_short_calls_speed: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Query detailed per-model, daily, and subagent breakdown for one conversation."""
     pricing = load_pricing_catalog(config.pricing_path)
@@ -379,6 +385,8 @@ def build_conversation_payload(
             tz=tz,
             rollup_subagents=rollup,
             pricing=pricing,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
         )
     finally:
         conn.close()

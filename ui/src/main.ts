@@ -22,6 +22,10 @@ interface TimingFields {
   active_seconds?: number;
   timed_calls?: number;
   timed_output_tokens?: number;
+  speed_model_seconds?: number;
+  speed_output_tokens?: number;
+  speed_excluded_heavy_media_calls?: number;
+  speed_excluded_short_calls?: number;
   output_tokens_per_sec?: number | null;
 }
 
@@ -382,6 +386,15 @@ function fmtTimedPct(timedCalls: number | undefined, totalCalls: number): string
   return `${pct}%`;
 }
 
+function timingExclusionSummary(r: TokenTotals): string | null {
+  const heavy = r.speed_excluded_heavy_media_calls ?? 0;
+  const shortCalls = r.speed_excluded_short_calls ?? 0;
+  const parts: string[] = [];
+  if (heavy > 0) parts.push(`${heavy.toLocaleString()} heavy-media (video/audio)`);
+  if (shortCalls > 0) parts.push(`${shortCalls.toLocaleString()} short (<500 out)`);
+  return parts.length > 0 ? `Out/s excludes ${parts.join(' and ')} call(s)` : null;
+}
+
 function timingTooltip(r: TokenTotals): string {
   const timed = r.timed_calls ?? 0;
   if (timed <= 0) return 'No timed calls recorded yet';
@@ -395,8 +408,16 @@ function timingTooltip(r: TokenTotals): string {
   if (r.output_tokens_per_sec !== null && r.output_tokens_per_sec !== undefined) {
     parts.push(`${fmtTokPerSec(r.output_tokens_per_sec)} out`);
   }
+  const excl = timingExclusionSummary(r);
+  if (excl) parts.push(excl);
   parts.push(`${timed.toLocaleString()}/${r.calls.toLocaleString()} calls timed`);
   return parts.join(' · ');
+}
+
+function renderTimingBar(tot: TokenTotals): string {
+  const excl = timingExclusionSummary(tot);
+  if (!excl) return '';
+  return `<div class="pricing-bar"><span class="c-muted">${esc(excl)}. Totals include all calls.</span></div>`;
 }
 
 function sumTotals(rows: TokenTotals[]): TokenTotals {
@@ -414,6 +435,10 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
   let waitSec = 0;
   let timedCalls = 0;
   let timedOut = 0;
+  let speedModelSec = 0;
+  let speedOut = 0;
+  let exclHeavy = 0;
+  let exclShort = 0;
   for (const r of rows) {
     calls += r.calls;
     uncached += r.uncached_input;
@@ -433,6 +458,10 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
     waitSec += r.user_wait_seconds ?? 0;
     timedCalls += r.timed_calls ?? 0;
     timedOut += r.timed_output_tokens ?? 0;
+    speedModelSec += r.speed_model_seconds ?? r.model_seconds ?? 0;
+    speedOut += r.speed_output_tokens ?? r.timed_output_tokens ?? 0;
+    exclHeavy += r.speed_excluded_heavy_media_calls ?? 0;
+    exclShort += r.speed_excluded_short_calls ?? 0;
   }
   const totalIn = uncached + cached;
   const hasPriced = pricedCalls > 0;
@@ -456,7 +485,11 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
     active_seconds: modelSec + toolSec,
     timed_calls: timedCalls,
     timed_output_tokens: timedOut,
-    output_tokens_per_sec: modelSec > 0 ? Math.round((timedOut / modelSec) * 10) / 10 : null,
+    speed_model_seconds: speedModelSec,
+    speed_output_tokens: speedOut,
+    speed_excluded_heavy_media_calls: exclHeavy,
+    speed_excluded_short_calls: exclShort,
+    output_tokens_per_sec: speedModelSec > 0 ? Math.round((speedOut / speedModelSec) * 10) / 10 : null,
   };
 }
 
@@ -1182,7 +1215,7 @@ function renderTable(data: DashboardPayload): string {
         <td></td>
         ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
+    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
   }
 
   if (state.tab === 'projects') {
@@ -1211,7 +1244,7 @@ function renderTable(data: DashboardPayload): string {
         <td class="num">${rows.reduce((a, r) => a + r.root_conversations, 0)}</td>
         ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
+    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
   }
 
   if (state.tab === 'models') {
@@ -1240,7 +1273,7 @@ function renderTable(data: DashboardPayload): string {
         <td class="c-dim">100%</td>
         ${metricFooterCells(tot, true)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
+    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
   }
 
   // days tab
@@ -1267,7 +1300,7 @@ function renderTable(data: DashboardPayload): string {
       <td class="c-dim">${rows.length}d</td>
       ${metricFooterCells(tot)}
     </tr></tfoot>
-  </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : ''}`;
+  </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
 }
 
 function renderDetail(d: ConversationDetailPayload): string {

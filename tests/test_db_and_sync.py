@@ -368,15 +368,15 @@ def test_schema_v2_migration_adds_timing_columns_and_clears_sync_state(tmp_path:
     finally:
         ro.close()
 
-    # Writable open migrates to v3, preserves existing rows, and invalidates sync_state for backfill.
+    # Writable open migrates to v4, preserves existing rows, and invalidates sync_state for backfill.
     rw = open_db(db_path)
     try:
         ver = rw.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()["value"]
-        assert ver == "3"
+        assert ver == "4"
         assert rw.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 1
         assert rw.execute("SELECT COUNT(*) FROM sync_state").fetchone()[0] == 0
         cols = {row["name"] for row in rw.execute("PRAGMA table_info(invocations)")}
-        assert {"model_seconds", "tool_seconds", "user_wait_seconds"} <= cols
+        assert {"model_seconds", "tool_seconds", "user_wait_seconds", "has_heavy_media"} <= cols
     finally:
         rw.close()
 

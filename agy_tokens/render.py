@@ -263,6 +263,18 @@ def _print_partial_cost_footnote(console: Console, costs: Sequence[CostBreakdown
         console.print(f"[dim]* Excludes {unpriced_total:,} unpriced call(s) with unknown/unmapped model rates.[/dim]")
 
 
+def _print_speed_exclusion_footnote(console: Console, timings: Sequence[TimingTotals]) -> None:
+    heavy = sum(t.speed_excluded_heavy_media_calls for t in timings)
+    short = sum(t.speed_excluded_short_calls for t in timings)
+    parts: list[str] = []
+    if heavy > 0:
+        parts.append(f"{heavy:,} heavy-media (video/audio)")
+    if short > 0:
+        parts.append(f"{short:,} short (<500 out)")
+    if parts:
+        console.print(f"[dim]Out/s excludes {' and '.join(parts)} call(s).[/dim]")
+
+
 def _add_token_columns(table: Table, *, include_total_input: bool = True, include_est_cost: bool = True) -> None:
     table.add_column("Calls", justify="right", style="dim", no_wrap=True)
     table.add_column("Uncached", justify="right", style="cyan", no_wrap=True)
@@ -458,32 +470,38 @@ def render_days(
     grand_cost = sum_costs([r.cost for r in rows])
     grand_timing = sum_timings([r.timing for r in rows])
     offset = 3 if by_model else 2
-    if timing_detail:
-        _add_timing_columns(table)
-        footer_cells = _timing_cells(grand, grand_timing, exact=exact)
-    elif cost_detail:
-        _add_cost_columns(table)
-        footer_cells = _cost_cells(grand, grand_cost, exact=exact)
-    else:
-        _add_token_columns(table)
-        footer_cells = _token_cells(grand, exact=exact, cost=grand_cost)
-    for idx, val in enumerate(footer_cells):
-        table.columns[offset + idx].footer = val
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail)
+    _apply_footer_cells(
+        table,
+        offset,
+        _metric_row_cells(
+            grand,
+            grand_cost,
+            grand_timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+        ),
+    )
 
     for r in rows:
         lead: list[str | Text] = [r.day, r.weekday]
         if by_model:
             lead.append(escape(r.model or "unknown"))
-        if timing_detail:
-            cells = _timing_cells(r.totals, r.timing, exact=exact)
-        elif cost_detail:
-            cells = _cost_cells(r.totals, r.cost, exact=exact)
-        else:
-            cells = _token_cells(r.totals, exact=exact, cost=r.cost)
+        cells = _metric_row_cells(
+            r.totals,
+            r.cost,
+            r.timing,
+            exact=exact,
+            cost_detail=cost_detail,
+            timing_detail=timing_detail,
+        )
         table.add_row(*lead, *cells)
 
     console.print(table)
-    if not timing_detail:
+    if timing_detail:
+        _print_speed_exclusion_footnote(console, [r.timing for r in rows])
+    else:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
@@ -541,8 +559,11 @@ def render_models(
         table.add_row(escape(r.model), f"{share:4.1f}%", *cells)
 
     console.print(table)
-    if show_footer and not timing_detail:
-        _print_partial_cost_footnote(console, [r.cost for r in rows])
+    if show_footer:
+        if timing_detail:
+            _print_speed_exclusion_footnote(console, [r.timing for r in rows])
+        else:
+            _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_projects(
@@ -600,8 +621,11 @@ def render_projects(
         table.add_row(escape(r.project_name), conv_label, *cells)
 
     console.print(table)
-    if show_footer and not timing_detail:
-        _print_partial_cost_footnote(console, [r.cost for r in rows])
+    if show_footer:
+        if timing_detail:
+            _print_speed_exclusion_footnote(console, [r.timing for r in rows])
+        else:
+            _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 
 def render_conversations(
@@ -663,7 +687,9 @@ def render_conversations(
         table.add_row(r.conversation_id[:8], date_only, escape(r.project_name), label, *cells)
 
     console.print(table)
-    if not timing_detail:
+    if timing_detail:
+        _print_speed_exclusion_footnote(console, [r.timing for r in rows])
+    else:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
 
 

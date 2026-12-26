@@ -20,6 +20,7 @@ from agy_tokens.db import (
     QuotaCycleMergeRow,
     QuotaLatestMergeRow,
     QuotaSnapshotMergeRow,
+    has_heavy_media_column,
     has_invocation_timing_columns,
     inherit_subagent_projects,
     merge_conversation,
@@ -434,11 +435,13 @@ def read_snapshot_payload(
     )
 
     has_timings = has_invocation_timing_columns(conn)
+    has_heavy = has_heavy_media_column(conn)
     timing_select = (
         "model_seconds, tool_seconds, user_wait_seconds"
         if has_timings
         else "NULL AS model_seconds, NULL AS tool_seconds, NULL AS user_wait_seconds"
     )
+    heavy_select = "has_heavy_media" if has_heavy else "0 AS has_heavy_media"
     invocations = tuple(
         InvocationRecord(
             conversation_id=str(r["conversation_id"]),
@@ -452,12 +455,13 @@ def read_snapshot_payload(
             model_seconds=int(r["model_seconds"]) if r["model_seconds"] is not None else None,
             tool_seconds=int(r["tool_seconds"]) if r["tool_seconds"] is not None else None,
             user_wait_seconds=int(r["user_wait_seconds"]) if r["user_wait_seconds"] is not None else None,
+            has_heavy_media=bool(r["has_heavy_media"]),
         )
         for r in conn.execute(
             f"""
             SELECT conversation_id, step_index, created_at, step_type, model,
                    uncached_input_tokens, cache_read_tokens, output_tokens,
-                   {timing_select}
+                   {timing_select}, {heavy_select}
             FROM invocations
             ORDER BY conversation_id, step_index, created_at
             """,  # noqa: S608
@@ -592,6 +596,7 @@ def encode_snapshot_bytes(payload: SnapshotPayload, *, encryption_key: str | Non
                 **({"model_seconds": inv.model_seconds} if inv.model_seconds is not None else {}),
                 **({"tool_seconds": inv.tool_seconds} if inv.tool_seconds is not None else {}),
                 **({"user_wait_seconds": inv.user_wait_seconds} if inv.user_wait_seconds is not None else {}),
+                **({"has_heavy_media": True} if inv.has_heavy_media else {}),
             }
             for inv in payload.invocations
         ],
@@ -730,6 +735,7 @@ def decode_snapshot_bytes(data: bytes, *, encryption_key: str | None = None) -> 
             model_seconds=_opt_int(inv.get("model_seconds")),
             tool_seconds=_opt_int(inv.get("tool_seconds")),
             user_wait_seconds=_opt_int(inv.get("user_wait_seconds")),
+            has_heavy_media=bool(inv.get("has_heavy_media", False)),
         )
         for inv in _parse_list_of_dicts(doc, "invocations")
     )
