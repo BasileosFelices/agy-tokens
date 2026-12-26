@@ -11,6 +11,7 @@ interface CostFields {
   est_input_cost_usd?: number | null;
   est_cache_cost_usd?: number | null;
   est_output_cost_usd?: number | null;
+  est_cost_per_call_usd?: number | null;
   priced_calls?: number;
   unpriced_calls?: number;
 }
@@ -26,6 +27,9 @@ interface TimingFields {
   speed_output_tokens?: number;
   speed_excluded_heavy_media_calls?: number;
   speed_excluded_short_calls?: number;
+  avg_model_seconds?: number | null;
+  p50_model_seconds?: number | null;
+  p90_model_seconds?: number | null;
   output_tokens_per_sec?: number | null;
 }
 
@@ -54,6 +58,7 @@ interface TokenTotals extends CostFields, TimingFields {
   total_input: number;
   cache_hit_pct: number;
   output: number;
+  avg_output_per_call?: number | null;
   total_tokens: number;
 }
 
@@ -223,7 +228,7 @@ interface ConversationDetailPayload {
 }
 
 type ActiveTab = 'conversations' | 'projects' | 'models' | 'days' | 'quota';
-type DetailMode = 'tokens' | 'costs' | 'timing';
+type DetailMode = 'tokens' | 'costs' | 'timing' | 'speed';
 
 const QUOTA_STALE_MS = 5 * 60 * 1000;
 
@@ -325,6 +330,19 @@ function fmtUsd(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
+function fmtUsdPerCallValue(amount: number): string {
+  if (amount === 0) return '$0.000';
+  if (Math.abs(amount) < 0.01) return `$${amount.toFixed(4)}`;
+  if (Math.abs(amount) < 1) return `$${amount.toFixed(3)}`;
+  return fmtUsd(amount);
+}
+
+function fmtUsdPerCall(row: CostFields): string {
+  if (row.est_cost_per_call_usd === null || row.est_cost_per_call_usd === undefined) return '—';
+  const partial = (row.unpriced_calls ?? 0) > 0 && (row.priced_calls ?? 0) > 0;
+  return `${fmtUsdPerCallValue(row.est_cost_per_call_usd)}${partial ? '*' : ''}`;
+}
+
 function fmtCost(row: CostFields, prefix = ''): string {
   if (row.est_cost_usd === null || row.est_cost_usd === undefined) return '—';
   const partial = (row.unpriced_calls ?? 0) > 0 && (row.priced_calls ?? 0) > 0;
@@ -345,6 +363,9 @@ function costTooltip(row: CostFields): string {
     `Cache ${fmtUsd(row.est_cache_cost_usd ?? 0)}`,
     `Out ${fmtUsd(row.est_output_cost_usd ?? 0)}`,
   ];
+  if (row.est_cost_per_call_usd !== null && row.est_cost_per_call_usd !== undefined) {
+    parts.push(`${fmtUsdPerCallValue(row.est_cost_per_call_usd)}/call`);
+  }
   if ((row.unpriced_calls ?? 0) > 0) {
     parts.push(`${row.unpriced_calls} unpriced excl.`);
   }
@@ -380,6 +401,17 @@ function fmtTokPerSec(tps: number | null | undefined): string {
   return tps >= 100 ? `${Math.round(tps)}/s` : `${tps.toFixed(1)}/s`;
 }
 
+function fmtCallSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
+  const val = Math.max(0, seconds);
+  return val < 60 ? `${val.toFixed(1)}s` : fmtActiveDuration(Math.round(val));
+}
+
+function fmtAvgOutPerCall(avgOut: number | null | undefined): string {
+  if (avgOut === null || avgOut === undefined || Number.isNaN(avgOut)) return '—';
+  return fmtTokens(Math.round(avgOut));
+}
+
 function fmtTimedPct(timedCalls: number | undefined, totalCalls: number): string {
   if (!timedCalls || totalCalls <= 0) return '—';
   const pct = Math.min(100, Math.max(0, Math.round((timedCalls / totalCalls) * 100)));
@@ -405,6 +437,15 @@ function timingTooltip(r: TokenTotals): string {
   if ((r.user_wait_seconds ?? 0) > 0) {
     parts.push(`User wait ${fmtActiveDuration(r.user_wait_seconds)}`);
   }
+  if (r.avg_model_seconds !== null && r.avg_model_seconds !== undefined) {
+    parts.push(`Avg ${fmtCallSeconds(r.avg_model_seconds)}/call`);
+  }
+  if (r.p50_model_seconds !== null && r.p50_model_seconds !== undefined) {
+    parts.push(`p50 ${fmtCallSeconds(r.p50_model_seconds)}`);
+  }
+  if (r.p90_model_seconds !== null && r.p90_model_seconds !== undefined) {
+    parts.push(`p90 ${fmtCallSeconds(r.p90_model_seconds)}`);
+  }
   if (r.output_tokens_per_sec !== null && r.output_tokens_per_sec !== undefined) {
     parts.push(`${fmtTokPerSec(r.output_tokens_per_sec)} out`);
   }
@@ -420,7 +461,22 @@ function renderTimingBar(tot: TokenTotals): string {
   return `<div class="pricing-bar"><span class="c-muted">${esc(excl)}. Totals include all calls.</span></div>`;
 }
 
-function sumTotals(rows: TokenTotals[]): TokenTotals {
+function renderSpeedBar(tot: TokenTotals): string {
+  const notes: string[] = [];
+  if ((tot.timed_calls ?? 0) > 0) {
+    notes.push('Avg/p50/p90 include all timed calls');
+  }
+  const excl = timingExclusionSummary(tot);
+  if (excl) notes.push(excl);
+  const unpriced = tot.unpriced_calls ?? 0;
+  if (unpriced > 0) {
+    notes.push(`* excludes ${unpriced.toLocaleString()} unpriced call(s)`);
+  }
+  if (notes.length === 0) return '';
+  return `<div class="pricing-bar"><span class="c-muted">${esc(notes.join(' · '))}.</span></div>`;
+}
+
+function sumTotals(rows: TokenTotals[], pooled?: TimingFields | null): TokenTotals {
   let calls = 0;
   let uncached = 0;
   let cached = 0;
@@ -465,6 +521,7 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
   }
   const totalIn = uncached + cached;
   const hasPriced = pricedCalls > 0;
+  const totalUsd = inUsd + cacheUsd + outUsd;
   return {
     calls,
     uncached_input: uncached,
@@ -472,11 +529,13 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
     total_input: totalIn,
     cache_hit_pct: totalIn > 0 ? Math.round((cached / totalIn) * 1000) / 10 : 0,
     output,
+    avg_output_per_call: calls > 0 ? Math.round((output / calls) * 10) / 10 : null,
     total_tokens: totalIn + output,
-    est_cost_usd: hasPriced ? inUsd + cacheUsd + outUsd : null,
+    est_cost_usd: hasPriced ? totalUsd : null,
     est_input_cost_usd: hasPriced ? inUsd : null,
     est_cache_cost_usd: hasPriced ? cacheUsd : null,
     est_output_cost_usd: hasPriced ? outUsd : null,
+    est_cost_per_call_usd: hasPriced ? totalUsd / pricedCalls : null,
     priced_calls: pricedCalls,
     unpriced_calls: unpricedCalls,
     model_seconds: modelSec,
@@ -489,6 +548,9 @@ function sumTotals(rows: TokenTotals[]): TokenTotals {
     speed_output_tokens: speedOut,
     speed_excluded_heavy_media_calls: exclHeavy,
     speed_excluded_short_calls: exclShort,
+    avg_model_seconds: timedCalls > 0 ? Math.round((modelSec / timedCalls) * 10) / 10 : null,
+    p50_model_seconds: pooled?.p50_model_seconds ?? null,
+    p90_model_seconds: pooled?.p90_model_seconds ?? null,
     output_tokens_per_sec: speedModelSec > 0 ? Math.round((speedOut / speedModelSec) * 10) / 10 : null,
   };
 }
@@ -810,12 +872,16 @@ function renderMetricStrip(
   const hasTiming = (t.timed_calls ?? 0) > 0;
   const timeSubParts: string[] = [];
   if (hasTiming) {
-    timeSubParts.push(`${fmtActiveDuration(t.tool_seconds)} tools`);
-    if ((t.user_wait_seconds ?? 0) > 0) {
-      timeSubParts.push(`${fmtActiveDuration(t.user_wait_seconds)} wait`);
+    if (t.p50_model_seconds !== null && t.p50_model_seconds !== undefined) {
+      timeSubParts.push(`p50 ${fmtCallSeconds(t.p50_model_seconds)}`);
+    }
+    if (t.p90_model_seconds !== null && t.p90_model_seconds !== undefined) {
+      timeSubParts.push(`p90 ${fmtCallSeconds(t.p90_model_seconds)}`);
     }
     if (t.output_tokens_per_sec !== null && t.output_tokens_per_sec !== undefined) {
       timeSubParts.push(fmtTokPerSec(t.output_tokens_per_sec));
+    } else {
+      timeSubParts.push(`${fmtActiveDuration(t.tool_seconds)} tools`);
     }
   }
   const timeSub = hasTiming ? timeSubParts.join(' · ') : 'No timed calls yet';
@@ -850,17 +916,38 @@ function renderMetricStrip(
   </section>`;
 }
 
+function renderDetailModeSegmented(): string {
+  const modes: Array<[DetailMode, string, string]> = [
+    ['tokens', 'Tokens', 'Show token counts and cache hit rate'],
+    ['costs', 'Costs', 'Show detailed API cost breakdown and $/call'],
+    ['timing', 'Timing', 'Show model/tool/user-wait time accounting'],
+    ['speed', 'Speed', 'Compare per-call latency (p50/p90/avg), out/call, $/call, and Out/s'],
+  ];
+  return `<div class="segmented" role="group" aria-label="Metric view">${modes
+    .map(
+      ([mode, label, tip]) =>
+        `<button class="seg-btn ${state.detailMode === mode ? 'active' : ''}" data-detail-mode="${mode}" title="${esc(tip)}">${label}</button>`,
+    )
+    .join('')}</div>`;
+}
+
 function metricHeaders(includeRate = false): string {
+  if (state.detailMode === 'speed') {
+    return `<th class="num">Calls</th><th class="num">Avg/call</th><th class="num">p50/call</th><th class="num">p90/call</th><th class="num">Out/call</th><th class="num">$/call</th><th class="num">Out/s</th><th class="num">Timed</th>`;
+  }
   if (state.detailMode === 'timing') {
     return `<th class="num">Calls</th><th class="num">Total</th><th class="num">Model</th><th class="num">Tools</th><th class="num">Wait</th><th class="num">Active</th><th class="num">Out/s</th><th class="num">Timed</th>`;
   }
   if (state.detailMode === 'costs') {
-    return `${includeRate ? '<th class="num">Rate / 1M</th>' : ''}<th class="num">Calls</th><th class="num">Total</th><th class="num">In $</th><th class="num">Cache $</th><th class="num">Out $</th><th class="num">Est. $</th>`;
+    return `${includeRate ? '<th class="num">Rate / 1M</th>' : ''}<th class="num">Calls</th><th class="num">Total</th><th class="num">In $</th><th class="num">Cache $</th><th class="num">Out $</th><th class="num">$/call</th><th class="num">Est. $</th>`;
   }
   return `<th class="num">Calls</th><th class="num">Uncached</th><th class="num">Cached</th><th class="num">Cache%</th><th class="num">Output</th><th class="num">Total</th><th class="num">Est. $</th>`;
 }
 
 function metricCells(r: TokenTotals, rate?: ModelRate | null, includeRate = false): string {
+  if (state.detailMode === 'speed') {
+    return `<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary" title="${esc(timingTooltip(r))}">${fmtCallSeconds(r.avg_model_seconds)}</td><td class="num num-primary" title="${esc(timingTooltip(r))}">${fmtCallSeconds(r.p50_model_seconds)}</td><td class="num num-secondary" title="${esc(timingTooltip(r))}">${fmtCallSeconds(r.p90_model_seconds)}</td><td class="num num-secondary">${fmtAvgOutPerCall(r.avg_output_per_call)}</td><td class="num num-cost" title="${esc(costTooltip(r))}">${fmtUsdPerCall(r)}</td><td class="num num-secondary">${fmtTokPerSec(r.output_tokens_per_sec)}</td><td class="num c-muted">${fmtTimedPct(r.timed_calls, r.calls)}</td>`;
+  }
   if (state.detailMode === 'timing') {
     const hasTiming = (r.timed_calls ?? 0) > 0;
     return `<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.total_tokens)}</td><td class="num num-primary" title="${esc(timingTooltip(r))}">${fmtActiveDuration(r.model_seconds, hasTiming)}</td><td class="num num-secondary">${fmtActiveDuration(r.tool_seconds, hasTiming)}</td><td class="num num-secondary">${fmtActiveDuration(r.user_wait_seconds, hasTiming)}</td><td class="num num-secondary">${fmtActiveDuration(r.active_seconds, hasTiming)}</td><td class="num num-secondary">${fmtTokPerSec(r.output_tokens_per_sec)}</td><td class="num c-muted">${fmtTimedPct(r.timed_calls, r.calls)}</td>`;
@@ -869,20 +956,30 @@ function metricCells(r: TokenTotals, rate?: ModelRate | null, includeRate = fals
     const rateCell = includeRate
       ? `<td class="num c-muted mono" title="${esc(rate ? `${rate.model_key} (${rate.origin})` : 'Unpriced')}">${esc(fmtRateTriple(rate))}</td>`
       : '';
-    return `${rateCell}<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.total_tokens)}</td><td class="num num-secondary">${fmtCostPart(r.est_input_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_cache_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_output_cost_usd)}</td><td class="num num-primary" title="${esc(costTooltip(r))}">${fmtCost(r)}</td>`;
+    return `${rateCell}<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.total_tokens)}</td><td class="num num-secondary">${fmtCostPart(r.est_input_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_cache_cost_usd)}</td><td class="num num-secondary">${fmtCostPart(r.est_output_cost_usd)}</td><td class="num num-cost" title="${esc(costTooltip(r))}">${fmtUsdPerCall(r)}</td><td class="num num-primary" title="${esc(costTooltip(r))}">${fmtCost(r)}</td>`;
   }
   return `<td class="num num-secondary">${r.calls.toLocaleString()}</td><td class="num num-secondary">${fmtTokens(r.uncached_input)}</td><td class="num num-secondary">${fmtTokens(r.cache_read)}</td><td class="num ${cacheClass(r.cache_hit_pct)}">${r.cache_hit_pct.toFixed(1)}%</td><td class="num num-secondary">${fmtTokens(r.output)}</td><td class="num num-primary">${fmtTokens(r.total_tokens)}</td><td class="num num-cost" title="${esc(costTooltip(r))}">${fmtCost(r)}</td>`;
 }
 
 function metricFooterCells(tot: TokenTotals, includeRate = false): string {
+  if (state.detailMode === 'speed') {
+    return `<td class="num">${tot.calls.toLocaleString()}</td><td class="num" title="${esc(timingTooltip(tot))}">${fmtCallSeconds(tot.avg_model_seconds)}</td><td class="num" title="${esc(timingTooltip(tot))}">${fmtCallSeconds(tot.p50_model_seconds)}</td><td class="num" title="${esc(timingTooltip(tot))}">${fmtCallSeconds(tot.p90_model_seconds)}</td><td class="num">${fmtAvgOutPerCall(tot.avg_output_per_call)}</td><td class="num num-cost" title="${esc(costTooltip(tot))}">${fmtUsdPerCall(tot)}</td><td class="num">${fmtTokPerSec(tot.output_tokens_per_sec)}</td><td class="num c-muted">${fmtTimedPct(tot.timed_calls, tot.calls)}</td>`;
+  }
   if (state.detailMode === 'timing') {
     const hasTiming = (tot.timed_calls ?? 0) > 0;
     return `<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num" title="${esc(timingTooltip(tot))}">${fmtActiveDuration(tot.model_seconds, hasTiming)}</td><td class="num">${fmtActiveDuration(tot.tool_seconds, hasTiming)}</td><td class="num">${fmtActiveDuration(tot.user_wait_seconds, hasTiming)}</td><td class="num">${fmtActiveDuration(tot.active_seconds, hasTiming)}</td><td class="num">${fmtTokPerSec(tot.output_tokens_per_sec)}</td><td class="num c-muted">${fmtTimedPct(tot.timed_calls, tot.calls)}</td>`;
   }
   if (state.detailMode === 'costs') {
-    return `${includeRate ? '<td></td>' : ''}<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num">${fmtCostPart(tot.est_input_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_cache_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_output_cost_usd)}</td><td class="num" title="${esc(costTooltip(tot))}">${fmtCost(tot)}</td>`;
+    return `${includeRate ? '<td></td>' : ''}<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num">${fmtCostPart(tot.est_input_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_cache_cost_usd)}</td><td class="num">${fmtCostPart(tot.est_output_cost_usd)}</td><td class="num num-cost" title="${esc(costTooltip(tot))}">${fmtUsdPerCall(tot)}</td><td class="num" title="${esc(costTooltip(tot))}">${fmtCost(tot)}</td>`;
   }
   return `<td class="num">${tot.calls.toLocaleString()}</td><td class="num">${fmtTokens(tot.uncached_input)}</td><td class="num">${fmtTokens(tot.cache_read)}</td><td class="num ${cacheClass(tot.cache_hit_pct)}">${tot.cache_hit_pct.toFixed(1)}%</td><td class="num">${fmtTokens(tot.output)}</td><td class="num">${fmtTokens(tot.total_tokens)}</td><td class="num num-cost" title="${esc(costTooltip(tot))}">${fmtCost(tot)}</td>`;
+}
+
+function renderModeFooterBar(data: DashboardPayload, tot: TokenTotals): string {
+  if (state.detailMode === 'costs') return renderPricingBar(data, tot.unpriced_calls ?? 0);
+  if (state.detailMode === 'timing') return renderTimingBar(tot);
+  if (state.detailMode === 'speed') return renderSpeedBar(tot);
+  return '';
 }
 
 function renderPricingBar(data: DashboardPayload, unpricedCalls: number): string {
@@ -1215,7 +1312,7 @@ function renderTable(data: DashboardPayload): string {
         <td></td>
         ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
+    </table></div>${renderModeFooterBar(data, tot)}`;
   }
 
   if (state.tab === 'projects') {
@@ -1223,7 +1320,7 @@ function renderTable(data: DashboardPayload): string {
       ? data.projects.filter((r) => r.project_name.toLowerCase().includes(q))
       : data.projects;
     if (rows.length === 0) return `<div class="empty-state">No matching projects.</div>`;
-    const tot = sumTotals(rows);
+    const tot = sumTotals(rows, q ? null : data.summary.totals);
     return `<div class="table-wrap"><table>
       <thead><tr>
         <th>Project</th>
@@ -1244,13 +1341,13 @@ function renderTable(data: DashboardPayload): string {
         <td class="num">${rows.reduce((a, r) => a + r.root_conversations, 0)}</td>
         ${metricFooterCells(tot)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
+    </table></div>${renderModeFooterBar(data, tot)}`;
   }
 
   if (state.tab === 'models') {
     const rows = q ? data.models.filter((r) => r.model.toLowerCase().includes(q)) : data.models;
     if (rows.length === 0) return `<div class="empty-state">No matching models.</div>`;
-    const tot = sumTotals(rows);
+    const tot = sumTotals(rows, q ? null : data.summary.totals);
     const grand = data.summary.totals.total_tokens || 1;
     return `<div class="table-wrap"><table>
       <thead><tr>
@@ -1273,13 +1370,13 @@ function renderTable(data: DashboardPayload): string {
         <td class="c-dim">100%</td>
         ${metricFooterCells(tot, true)}
       </tr></tfoot>
-    </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
+    </table></div>${renderModeFooterBar(data, tot)}`;
   }
 
   // days tab
   const rows = [...data.days].reverse();
   if (rows.length === 0) return `<div class="empty-state">No daily records in this range.</div>`;
-  const tot = sumTotals(rows);
+  const tot = sumTotals(rows, data.summary.totals);
   return `<div class="table-wrap"><table>
     <thead><tr>
       <th>Date</th>
@@ -1300,7 +1397,7 @@ function renderTable(data: DashboardPayload): string {
       <td class="c-dim">${rows.length}d</td>
       ${metricFooterCells(tot)}
     </tr></tfoot>
-  </table></div>${state.detailMode === 'costs' ? renderPricingBar(data, tot.unpriced_calls ?? 0) : state.detailMode === 'timing' ? renderTimingBar(tot) : ''}`;
+  </table></div>${renderModeFooterBar(data, tot)}`;
 }
 
 function renderDetail(d: ConversationDetailPayload): string {
@@ -1331,8 +1428,7 @@ function renderDetail(d: ConversationDetailPayload): string {
       <div class="topbar">
         <button class="btn ghost" id="btn-back">← All usage</button>
         <div class="controls-row">
-          <button class="btn ${state.detailMode === 'costs' ? 'active-toggle' : ''}" id="btn-costs" title="Toggle detailed API cost breakdown">Costs</button>
-          <button class="btn ${state.detailMode === 'timing' ? 'active-toggle' : ''}" id="btn-timing" title="Toggle model/tool/user-wait timing breakdown">Timing</button>
+          ${renderDetailModeSegmented()}
           <button class="btn ${state.exact ? 'active-toggle' : ''}" id="btn-exact">${state.exact ? 'Exact' : 'Compact'}</button>
         </div>
       </div>
@@ -1421,8 +1517,7 @@ function render(): void {
               )
               .join('')}
           </div>
-          <button class="btn ${state.detailMode === 'costs' ? 'active-toggle' : ''}" id="btn-costs" title="Toggle detailed API cost breakdown">Costs</button>
-          <button class="btn ${state.detailMode === 'timing' ? 'active-toggle' : ''}" id="btn-timing" title="Toggle model/tool/user-wait timing breakdown">Timing</button>
+          ${renderDetailModeSegmented()}
           <button class="btn ${state.exact ? 'active-toggle' : ''}" id="btn-exact" title="Toggle exact vs compact numbers">${state.exact ? 'Exact' : 'Compact'}</button>
           <button class="btn" id="btn-sync" ${state.busy ? 'disabled' : ''}>↻ Sync</button>
         </div>
@@ -1509,16 +1604,17 @@ function bindDetailEvents(): void {
     state.busy = false;
     render();
   });
-  document.getElementById('btn-costs')?.addEventListener('click', () => {
-    state.detailMode = state.detailMode === 'costs' ? 'tokens' : 'costs';
-    render();
-  });
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-detail-mode]')) {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.detailMode as DetailMode | undefined;
+      if (mode) {
+        state.detailMode = mode;
+        render();
+      }
+    });
+  }
   document.getElementById('btn-cost-pill')?.addEventListener('click', () => {
     state.detailMode = state.detailMode === 'costs' ? 'tokens' : 'costs';
-    render();
-  });
-  document.getElementById('btn-timing')?.addEventListener('click', () => {
-    state.detailMode = state.detailMode === 'timing' ? 'tokens' : 'timing';
     render();
   });
   document.getElementById('btn-exact')?.addEventListener('click', () => {
@@ -1556,18 +1652,18 @@ function bindDashboardEvents(data: DashboardPayload): void {
     });
   }
 
-  document.getElementById('btn-costs')?.addEventListener('click', () => {
-    state.detailMode = state.detailMode === 'costs' ? 'tokens' : 'costs';
-    render();
-  });
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-detail-mode]')) {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.detailMode as DetailMode | undefined;
+      if (mode) {
+        state.detailMode = mode;
+        render();
+      }
+    });
+  }
 
   document.getElementById('btn-cost-pill')?.addEventListener('click', () => {
     state.detailMode = state.detailMode === 'costs' ? 'tokens' : 'costs';
-    render();
-  });
-
-  document.getElementById('btn-timing')?.addEventListener('click', () => {
-    state.detailMode = state.detailMode === 'timing' ? 'tokens' : 'timing';
     render();
   });
 

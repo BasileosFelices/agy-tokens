@@ -510,3 +510,139 @@ def test_cli_speed_excludes_heavy_media_and_short_calls_by_default(
     assert m_all["output_tokens_per_sec"] == pytest.approx(17.5)
     assert m_all["speed_excluded_heavy_media_calls"] == 0
     assert m_all["speed_excluded_short_calls"] == 0
+
+
+def test_cli_speed_view_and_cost_per_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "usage.db"
+    brain_dir = tmp_path / "antigravity" / "brain"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir(parents=True)
+
+    conv_id = "cccc0000-0000-0000-0000-000000000004"
+    tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    lines = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:00Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 1000,
+            "cache_read_tokens": 0,
+            "output_tokens": 1000,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:00:10Z",
+            "content": "Created At: 2026-12-20T10:00:10Z\nCompleted At: 2026-12-20T10:00:11Z\nOK",
+        },
+        {
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:11Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 1000,
+            "output_tokens": 100,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:00:21Z",
+            "content": "Created At: 2026-12-20T10:00:21Z\nCompleted At: 2026-12-20T10:00:22Z\nOK",
+            "media": [{"mime_type": "video/mp4", "uri": "file:///tmp/demo.mp4"}],
+        },
+        {
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:22Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 2000,
+            "output_tokens": 1000,
+            "tool_calls": [{"name": "read_file"}],
+        },
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-20T10:02:02Z",
+            "content": "Created At: 2026-12-20T10:02:02Z\nCompleted At: 2026-12-20T10:02:03Z\nOK",
+        },
+    ]
+    tpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_dir))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_HOOKS_FILE", str(tmp_path / "hooks.json"))
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CSRF_TOKEN", raising=False)
+
+    assert runner.invoke(app, ["sync", "--no-api", "--no-quota"]).exit_code == 0
+
+    # New per-call metrics present in JSON (durations [10, 10, 100] -> p50=10.0, p90=82.0, avg=40.0)
+    res_json = runner.invoke(app, ["models", "--format", "json"])
+    assert res_json.exit_code == 0
+    m = json.loads(res_json.stdout)[0]
+    assert m["avg_model_seconds"] == pytest.approx(40.0)
+    assert m["p50_model_seconds"] == pytest.approx(10.0)
+    assert m["p90_model_seconds"] == pytest.approx(82.0)
+    assert m["avg_output_per_call"] == pytest.approx(700.0)
+    assert m["est_cost_per_call_usd"] is not None
+
+    # --speed renders per-call comparison table with p50/p90/Avg, Out/call, $/call, Out/s, and footnotes
+    res_speed = runner.invoke(app, ["models", "--speed"], env={"COLUMNS": "140"})
+    assert res_speed.exit_code == 0
+    for token in (
+        "Avg",
+        "p50",
+        "p90",
+        "Out/c",
+        "$/call",
+        "Out/s",
+        "Timed",
+        "40.0s",
+        "10.0s",
+        "1m 22s",
+        "Avg/p50/p90 (per call) include all timed calls.",
+        "Out/s excludes 1 heavy-media (video/audio) and 1 short (<500 out) call(s).",
+    ):
+        assert token in res_speed.stdout
+
+    # --costs includes $/call column and est_cost_per_call_usd in CSV
+    res_costs = runner.invoke(app, ["models", "--costs"], env={"COLUMNS": "140"})
+    assert res_costs.exit_code == 0
+    assert "$/call" in res_costs.stdout
+    res_costs_csv = runner.invoke(app, ["models", "--costs", "--format", "csv"])
+    assert res_costs_csv.exit_code == 0
+    assert "est_cost_per_call_usd" in res_costs_csv.stdout
+
+    # --speed CSV emits all per-call columns; --timing CSV appends avg/p50/p90
+    res_speed_csv = runner.invoke(app, ["models", "--speed", "--format", "csv"])
+    assert res_speed_csv.exit_code == 0
+    assert (
+        "timed_calls,avg_model_seconds,p50_model_seconds,p90_model_seconds,"
+        "avg_output_per_call,est_cost_per_call_usd,output_tokens_per_sec"
+    ) in res_speed_csv.stdout
+    res_timing_csv = runner.invoke(app, ["models", "--timing", "--format", "csv"])
+    assert res_timing_csv.exit_code == 0
+    assert "output_tokens_per_sec,avg_model_seconds,p50_model_seconds,p90_model_seconds" in res_timing_csv.stdout
+
+    # Mutual exclusivity among --costs, --timing, --speed
+    assert runner.invoke(app, ["models", "--speed", "--timing"]).exit_code == 1
+    assert runner.invoke(app, ["models", "--speed", "--costs"]).exit_code == 1
+
+    # summary --speed includes p50/p90 in overview panel and renders Top Models in speed layout
+    res_sum_speed = runner.invoke(app, ["summary", "--speed"], env={"COLUMNS": "140"})
+    assert res_sum_speed.exit_code == 0
+    for token in ("p50 10.0s", "p90 1m 22s", "Out/c"):
+        assert token in res_sum_speed.stdout

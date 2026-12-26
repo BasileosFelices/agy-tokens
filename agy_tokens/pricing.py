@@ -125,13 +125,19 @@ class CostBreakdown:
     def is_unpriced(self) -> bool:
         return self.priced_calls == 0 and self.unpriced_calls > 0
 
+    @property
+    def cost_per_call_usd(self) -> float | None:
+        return (self.total_usd / self.priced_calls) if self.priced_calls > 0 else None
+
     def to_dict(self) -> dict[str, float | int | None]:
         if self.has_priced:
+            per_call = self.cost_per_call_usd
             return {
                 "est_cost_usd": round(self.total_usd, _USD_ROUND_DIGITS),
                 "est_input_cost_usd": round(self.input_usd, _USD_ROUND_DIGITS),
                 "est_cache_cost_usd": round(self.cache_read_usd, _USD_ROUND_DIGITS),
                 "est_output_cost_usd": round(self.output_usd, _USD_ROUND_DIGITS),
+                "est_cost_per_call_usd": round(per_call, _USD_ROUND_DIGITS) if per_call is not None else None,
                 "priced_calls": self.priced_calls,
                 "unpriced_calls": self.unpriced_calls,
             }
@@ -140,6 +146,7 @@ class CostBreakdown:
             "est_input_cost_usd": None,
             "est_cache_cost_usd": None,
             "est_output_cost_usd": None,
+            "est_cost_per_call_usd": None,
             "priced_calls": self.priced_calls,
             "unpriced_calls": self.unpriced_calls,
         }

@@ -84,7 +84,9 @@ Once enabled in Antigravity App:
 # Overview dashboard
 agy-tokens summary
 agy-tokens summary --days 7
-agy-tokens summary --costs          # detailed input/cache/output API cost breakdown
+agy-tokens summary --costs          # detailed input/cache/output API cost breakdown + $/call
+agy-tokens summary --timing         # model/tool/user-wait wall-clock time accounting
+agy-tokens summary --speed          # per-call latency (p50/p90/avg), out/call, $/call, and Out/s
 
 # Breakdowns
 agy-tokens days --days 14
@@ -92,6 +94,7 @@ agy-tokens days --all
 agy-tokens days --by-model --days 7
 agy-tokens models
 agy-tokens models --costs
+agy-tokens models --speed           # compare models by p50/p90 s/call, verbosity, $/call, and Out/s
 agy-tokens projects
 agy-tokens conversations --limit 25
 agy-tokens conversations --project jpz --no-rollup

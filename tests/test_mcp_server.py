@@ -279,6 +279,14 @@ def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: py
     assert sc["summary"]["totals"]["tool_seconds"] == 13
     assert sc["summary"]["totals"]["user_wait_seconds"] == 30
     assert sc["summary"]["totals"]["timed_calls"] == 3
+    # Durations [10, 40, 100] -> avg=50.0, p50=40.0, p90=88.0; outputs [100, 800, 1000] -> avg=633.3
+    assert sc["summary"]["totals"]["avg_model_seconds"] == pytest.approx(50.0)
+    assert sc["summary"]["totals"]["p50_model_seconds"] == pytest.approx(40.0)
+    assert sc["summary"]["totals"]["p90_model_seconds"] == pytest.approx(88.0)
+    assert sc["summary"]["totals"]["avg_output_per_call"] == pytest.approx(633.3)
+    assert sc["summary"]["totals"]["est_cost_per_call_usd"] is not None
+    assert sc["models"][0]["p50_model_seconds"] == pytest.approx(40.0)
+    assert sc["models"][0]["p90_model_seconds"] == pytest.approx(88.0)
     # Cleaned speed excludes c-fast (<500 out) and c-video (heavy media) -> 800 / 40 = 20.0
     assert sc["summary"]["totals"]["output_tokens_per_sec"] == pytest.approx(20.0)
     assert sc["summary"]["totals"]["speed_excluded_heavy_media_calls"] == 1
@@ -289,4 +297,8 @@ def test_mcp_exposes_timing_fields_and_time_sort(tmp_path: Path, monkeypatch: py
     assert not detail.is_error
     assert detail.structured_content is not None
     assert detail.structured_content["totals"]["model_seconds"] == 40
+    assert detail.structured_content["totals"]["p50_model_seconds"] == pytest.approx(40.0)
+    assert detail.structured_content["totals"]["p90_model_seconds"] == pytest.approx(40.0)
+    assert detail.structured_content["totals"]["avg_output_per_call"] == pytest.approx(800.0)
+    assert detail.structured_content["totals"]["est_cost_per_call_usd"] is not None
     assert detail.structured_content["totals"]["user_wait_seconds"] == 30

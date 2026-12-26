@@ -43,6 +43,7 @@ _CACHE_HIGH_PCT = 75.0
 _CACHE_MID_PCT = 40.0
 _BYTES_KB = 1024.0
 _TINY_USD_THRESHOLD = 0.01
+_SUBDOLLAR_USD_THRESHOLD = 1.0
 _THOUSAND_USD_THRESHOLD = 1000.0
 _RATE_MIN_DECIMALS = 2
 _RATE_SUBCENT_EPS = 1e-9
@@ -105,6 +106,27 @@ def fmt_usd(amount: float) -> str:
     if abs(amount) >= _THOUSAND_USD_THRESHOLD:
         return f"${amount:,.2f}"
     return f"${amount:.2f}"
+
+
+def fmt_usd_per_call_str(amount: float) -> str:
+    """Format a per-call USD cost with extra precision below $1 (e.g. `$0.075`)."""
+    if amount == 0.0:
+        return "$0.000"
+    if abs(amount) < _TINY_USD_THRESHOLD:
+        return f"${amount:.4f}"
+    if abs(amount) < _SUBDOLLAR_USD_THRESHOLD:
+        return f"${amount:.3f}"
+    return fmt_usd(amount)
+
+
+def fmt_usd_per_call(cost: CostBreakdown, *, bold: bool = False) -> Text:
+    """Render estimated cost per priced call."""
+    per_call = cost.cost_per_call_usd
+    if per_call is None:
+        return Text("—", style="dim")
+    suffix = "*" if cost.is_partial else ""
+    style = "bold" if bold else "dim yellow"
+    return Text(f"{fmt_usd_per_call_str(per_call)}{suffix}", style=style)
 
 
 def fmt_cost(cost: CostBreakdown, *, prefix: str = "", bold: bool = False) -> Text:
@@ -171,6 +193,22 @@ def fmt_tok_per_sec(tps: float | None) -> Text:
     return Text(label, style="magenta")
 
 
+def fmt_call_seconds(seconds: float | None, *, style: str = "") -> Text:
+    """Format a per-call latency value as `8.0s` (<60s) or `2m 5s` (>=60s)."""
+    if seconds is None:
+        return Text("—", style="dim")
+    val = max(float(seconds), 0.0)
+    label = f"{val:.1f}s" if val < _TIMING_SECONDS_PER_MINUTE else fmt_active_duration(round(val))
+    return Text(label, style=style) if style else Text(label)
+
+
+def fmt_avg_output_per_call(avg_out: float | None, *, exact: bool = False) -> Text:
+    """Render average output tokens per call."""
+    if avg_out is None:
+        return Text("—", style="dim")
+    return Text(fmt_tokens(round(avg_out), exact=exact), style="magenta")
+
+
 def fmt_timed_coverage(timed_calls: int, total_calls: int) -> Text:
     """Render percentage of invocations with measured model timing."""
     if total_calls <= 0 or timed_calls <= 0:
@@ -190,6 +228,17 @@ def _add_timing_columns(table: Table) -> None:
     table.add_column("Timed", justify="right", style="dim", no_wrap=True)
 
 
+def _add_speed_columns(table: Table) -> None:
+    table.add_column("Calls", justify="right", style="dim", no_wrap=True)
+    table.add_column("Avg", justify="right", no_wrap=True)
+    table.add_column("p50", justify="right", no_wrap=True)
+    table.add_column("p90", justify="right", no_wrap=True)
+    table.add_column("Out/c", justify="right", no_wrap=True)
+    table.add_column("$/call", justify="right", no_wrap=True)
+    table.add_column("Out/s", justify="right", no_wrap=True)
+    table.add_column("Timed", justify="right", style="dim", no_wrap=True)
+
+
 def _timing_cells(totals: TokenTotals, timing: TimingTotals, *, exact: bool) -> list[str | Text]:
     has_data = timing.has_timing
     return [
@@ -204,12 +253,29 @@ def _timing_cells(totals: TokenTotals, timing: TimingTotals, *, exact: bool) -> 
     ]
 
 
+def _speed_cells(totals: TokenTotals, cost: CostBreakdown, timing: TimingTotals, *, exact: bool) -> list[str | Text]:
+    return [
+        f"{totals.calls:,}",
+        fmt_call_seconds(timing.avg_model_seconds, style="cyan"),
+        fmt_call_seconds(timing.p50_model_seconds, style="bold cyan"),
+        fmt_call_seconds(timing.p90_model_seconds, style="yellow"),
+        fmt_avg_output_per_call(totals.avg_output_per_call, exact=exact),
+        fmt_usd_per_call(cost),
+        fmt_tok_per_sec(timing.output_tokens_per_sec),
+        fmt_timed_coverage(timing.timed_calls, totals.calls),
+    ]
+
+
 def _format_timing_overview_note(timing: TimingTotals, *, total_calls: int) -> str:
     if not timing.has_timing:
         return "no timed calls yet (run `agy-tokens sync`)"
     parts = [f"{fmt_active_duration(timing.tool_seconds)} tools"]
     if timing.user_wait_seconds > 0:
         parts.append(f"{fmt_active_duration(timing.user_wait_seconds)} user wait")
+    if timing.p50_model_seconds is not None:
+        parts.append(f"p50 {fmt_call_seconds(timing.p50_model_seconds).plain}")
+    if timing.p90_model_seconds is not None:
+        parts.append(f"p90 {fmt_call_seconds(timing.p90_model_seconds).plain}")
     tps = timing.output_tokens_per_sec
     if tps is not None:
         parts.append(f"{tps:.1f} tok/s")
@@ -223,10 +289,13 @@ def _add_metric_columns(
     *,
     cost_detail: bool,
     timing_detail: bool,
+    speed_detail: bool = False,
     include_total_input: bool = True,
     include_rate: bool = False,
 ) -> None:
-    if timing_detail:
+    if speed_detail:
+        _add_speed_columns(table)
+    elif timing_detail:
         _add_timing_columns(table)
     elif cost_detail:
         _add_cost_columns(table, include_rate=include_rate)
@@ -242,9 +311,12 @@ def _metric_row_cells(
     exact: bool,
     cost_detail: bool,
     timing_detail: bool,
+    speed_detail: bool = False,
     include_total_input: bool = True,
     rate_label: str | None = None,
 ) -> list[str | Text]:
+    if speed_detail:
+        return _speed_cells(totals, cost, timing, exact=exact)
     if timing_detail:
         return _timing_cells(totals, timing, exact=exact)
     if cost_detail:
@@ -275,6 +347,17 @@ def _print_speed_exclusion_footnote(console: Console, timings: Sequence[TimingTo
         console.print(f"[dim]Out/s excludes {' and '.join(parts)} call(s).[/dim]")
 
 
+def _print_speed_view_footnotes(
+    console: Console,
+    timings: Sequence[TimingTotals],
+    costs: Sequence[CostBreakdown],
+) -> None:
+    if any(t.has_timing for t in timings):
+        console.print("[dim]Avg/p50/p90 (per call) include all timed calls.[/dim]")
+    _print_speed_exclusion_footnote(console, timings)
+    _print_partial_cost_footnote(console, costs)
+
+
 def _add_token_columns(table: Table, *, include_total_input: bool = True, include_est_cost: bool = True) -> None:
     table.add_column("Calls", justify="right", style="dim", no_wrap=True)
     table.add_column("Uncached", justify="right", style="cyan", no_wrap=True)
@@ -296,6 +379,7 @@ def _add_cost_columns(table: Table, *, include_rate: bool = False) -> None:
     table.add_column("In $", justify="right", style="cyan", no_wrap=True)
     table.add_column("Cache $", justify="right", style="green", no_wrap=True)
     table.add_column("Out $", justify="right", style="magenta", no_wrap=True)
+    table.add_column("$/call", justify="right", no_wrap=True)
     table.add_column("Est. $", justify="right", style="bold", no_wrap=True)
 
 
@@ -343,6 +427,7 @@ def _cost_cells(
             fmt_cost_part(cost.input_usd, has_priced=cost.has_priced),
             fmt_cost_part(cost.cache_read_usd, has_priced=cost.has_priced),
             fmt_cost_part(cost.output_usd, has_priced=cost.has_priced),
+            fmt_usd_per_call(cost),
             fmt_cost(cost, bold=True),
         ],
     )
@@ -371,6 +456,7 @@ def render_summary(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
 ) -> None:
     """Render the high-level token overview dashboard."""
     t = data.totals
@@ -395,7 +481,10 @@ def render_summary(
         Text(fmt_tokens(t.cache_read, exact=True), style="green"),
         Text.assemble("cache hit ", fmt_cache_pct(t.cache_hit_pct)),
     )
-    overview.add_row("Output", Text(fmt_tokens(t.output, exact=True), style="magenta"), f"{t.calls:,} model calls")
+    out_note = f"{t.calls:,} model calls"
+    if t.avg_output_per_call is not None:
+        out_note += f" · {fmt_tokens(round(t.avg_output_per_call), exact=exact)} avg/call"
+    overview.add_row("Output", Text(fmt_tokens(t.output, exact=True), style="magenta"), out_note)
     overview.add_row(
         "Scope",
         f"{data.root_conversations:,} convs (+{data.subagents:,} sub)",
@@ -403,14 +492,21 @@ def render_summary(
     )
     tm = data.timing
     model_time_text = (
-        Text(fmt_active_duration(tm.model_seconds), style="bold cyan" if timing_detail else "cyan")
+        Text(fmt_active_duration(tm.model_seconds), style="bold cyan" if (timing_detail or speed_detail) else "cyan")
         if tm.has_timing
         else Text("—", style="dim")
     )
     overview.add_row("Model time", model_time_text, _format_timing_overview_note(tm, total_calls=t.calls))
     c = data.cost
+    per_call_label = fmt_usd_per_call_str(c.cost_per_call_usd) if c.cost_per_call_usd is not None else None
     if cost_detail and c.has_priced:
         cost_note = f"{fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · {fmt_usd(c.output_usd)} out"
+        if per_call_label is not None:
+            cost_note += f" · {per_call_label}/call"
+        if c.unpriced_calls > 0:
+            cost_note += f" ({c.unpriced_calls:,} unpriced excl.)"
+    elif speed_detail and c.has_priced and per_call_label is not None:
+        cost_note = f"{per_call_label}/call"
         if c.unpriced_calls > 0:
             cost_note += f" ({c.unpriced_calls:,} unpriced excl.)"
     elif c.is_unpriced:
@@ -418,7 +514,7 @@ def render_summary(
     elif c.is_partial:
         cost_note = f"{c.unpriced_calls:,} unpriced calls excluded"
     else:
-        cost_note = "standard rates"
+        cost_note = f"{per_call_label}/call · standard rates" if per_call_label is not None else "standard rates"
     overview.add_row("Est. API cost", fmt_cost(c, prefix="~", bold=cost_detail), cost_note)
     console.print(Panel(overview, title=title, border_style="blue", expand=False))
 
@@ -430,6 +526,7 @@ def render_summary(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
             show_footer=False,
             grand_total_tokens=t.total_tokens,
         )
@@ -441,6 +538,7 @@ def render_summary(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
             show_footer=False,
         )
 
@@ -454,6 +552,8 @@ def render_days(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
+    pooled_percentiles: tuple[float | None, float | None] | None = None,
 ) -> None:
     """Render daily token usage table."""
     if not rows:
@@ -468,9 +568,10 @@ def render_days(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
-    grand_timing = sum_timings([r.timing for r in rows])
+    p50, p90 = pooled_percentiles if pooled_percentiles is not None else (None, None)
+    grand_timing = sum_timings([r.timing for r in rows], p50_model_seconds=p50, p90_model_seconds=p90)
     offset = 3 if by_model else 2
-    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail)
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, speed_detail=speed_detail)
     _apply_footer_cells(
         table,
         offset,
@@ -481,6 +582,7 @@ def render_days(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
         ),
     )
 
@@ -495,11 +597,14 @@ def render_days(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
         )
         table.add_row(*lead, *cells)
 
     console.print(table)
-    if timing_detail:
+    if speed_detail:
+        _print_speed_view_footnotes(console, [r.timing for r in rows], [r.cost for r in rows])
+    elif timing_detail:
         _print_speed_exclusion_footnote(console, [r.timing for r in rows])
     else:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
@@ -513,8 +618,10 @@ def render_models(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
     show_footer: bool = True,
     grand_total_tokens: int | None = None,
+    pooled_percentiles: tuple[float | None, float | None] | None = None,
 ) -> None:
     """Render model token breakdown table."""
     if not rows:
@@ -523,13 +630,20 @@ def render_models(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
-    grand_timing = sum_timings([r.timing for r in rows])
+    p50, p90 = pooled_percentiles if pooled_percentiles is not None else (None, None)
+    grand_timing = sum_timings([r.timing for r in rows], p50_model_seconds=p50, p90_model_seconds=p90)
     denom = grand_total_tokens if grand_total_tokens is not None else grand.total_tokens
 
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Model", style="yellow", no_wrap=True, footer="TOTAL")
     table.add_column("Share", justify="right", style="dim", no_wrap=True, footer="100.0%")
-    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, include_rate=True)
+    _add_metric_columns(
+        table,
+        cost_detail=cost_detail,
+        timing_detail=timing_detail,
+        speed_detail=speed_detail,
+        include_rate=True,
+    )
     if show_footer:
         _apply_footer_cells(
             table,
@@ -541,6 +655,7 @@ def render_models(
                 exact=exact,
                 cost_detail=cost_detail,
                 timing_detail=timing_detail,
+                speed_detail=speed_detail,
                 rate_label="",
             ),
         )
@@ -554,13 +669,16 @@ def render_models(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
             rate_label=fmt_rate_triple(r.matched_rate),
         )
         table.add_row(escape(r.model), f"{share:4.1f}%", *cells)
 
     console.print(table)
     if show_footer:
-        if timing_detail:
+        if speed_detail:
+            _print_speed_view_footnotes(console, [r.timing for r in rows], [r.cost for r in rows])
+        elif timing_detail:
             _print_speed_exclusion_footnote(console, [r.timing for r in rows])
         else:
             _print_partial_cost_footnote(console, [r.cost for r in rows])
@@ -574,7 +692,9 @@ def render_projects(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
     show_footer: bool = True,
+    pooled_percentiles: tuple[float | None, float | None] | None = None,
 ) -> None:
     """Render project token breakdown table."""
     if not rows:
@@ -583,7 +703,8 @@ def render_projects(
 
     grand = sum_totals([r.totals for r in rows])
     grand_cost = sum_costs([r.cost for r in rows])
-    grand_timing = sum_timings([r.timing for r in rows])
+    p50, p90 = pooled_percentiles if pooled_percentiles is not None else (None, None)
+    grand_timing = sum_timings([r.timing for r in rows], p50_model_seconds=p50, p90_model_seconds=p90)
     table = Table(title=title, box=box.SIMPLE_HEAVY, show_footer=show_footer)
     table.add_column("Project", style="bold blue", no_wrap=True, max_width=24, overflow="ellipsis", footer="TOTAL")
     table.add_column(
@@ -593,7 +714,7 @@ def render_projects(
         no_wrap=True,
         footer=f"{sum(r.root_conversations for r in rows):,}",
     )
-    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail)
+    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, speed_detail=speed_detail)
     if show_footer:
         _apply_footer_cells(
             table,
@@ -605,6 +726,7 @@ def render_projects(
                 exact=exact,
                 cost_detail=cost_detail,
                 timing_detail=timing_detail,
+                speed_detail=speed_detail,
             ),
         )
 
@@ -617,12 +739,15 @@ def render_projects(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
         )
         table.add_row(escape(r.project_name), conv_label, *cells)
 
     console.print(table)
     if show_footer:
-        if timing_detail:
+        if speed_detail:
+            _print_speed_view_footnotes(console, [r.timing for r in rows], [r.cost for r in rows])
+        elif timing_detail:
             _print_speed_exclusion_footnote(console, [r.timing for r in rows])
         else:
             _print_partial_cost_footnote(console, [r.cost for r in rows])
@@ -637,6 +762,7 @@ def render_conversations(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
     max_title_len: int = 26,
 ) -> None:
     """Render per-conversation token breakdown table."""
@@ -652,7 +778,13 @@ def render_conversations(
     table.add_column("Date", style="dim", no_wrap=True, footer=f"{len(rows)} shown")
     table.add_column("Project", style="blue", no_wrap=True, max_width=14, overflow="ellipsis")
     table.add_column("Conversation", no_wrap=True, max_width=max_title_len, overflow="ellipsis")
-    _add_metric_columns(table, cost_detail=cost_detail, timing_detail=timing_detail, include_total_input=False)
+    _add_metric_columns(
+        table,
+        cost_detail=cost_detail,
+        timing_detail=timing_detail,
+        speed_detail=speed_detail,
+        include_total_input=False,
+    )
     _apply_footer_cells(
         table,
         4,
@@ -663,6 +795,7 @@ def render_conversations(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
             include_total_input=False,
         ),
     )
@@ -682,12 +815,15 @@ def render_conversations(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
             include_total_input=False,
         )
         table.add_row(r.conversation_id[:8], date_only, escape(r.project_name), label, *cells)
 
     console.print(table)
-    if timing_detail:
+    if speed_detail:
+        _print_speed_view_footnotes(console, [r.timing for r in rows], [r.cost for r in rows])
+    elif timing_detail:
         _print_speed_exclusion_footnote(console, [r.timing for r in rows])
     else:
         _print_partial_cost_footnote(console, [r.cost for r in rows])
@@ -701,6 +837,7 @@ def render_conversation_detail(
     exact: bool = False,
     cost_detail: bool = False,
     timing_detail: bool = False,
+    speed_detail: bool = False,
 ) -> None:
     """Render detailed inspection view for a single conversation."""
     t = detail.totals
@@ -737,7 +874,7 @@ def render_conversation_detail(
     time_line = Text.assemble(
         (
             fmt_active_duration(tm.model_seconds, has_data=tm.has_timing),
-            "bold cyan" if timing_detail and tm.has_timing else ("cyan" if tm.has_timing else "dim"),
+            "bold cyan" if (timing_detail or speed_detail) and tm.has_timing else ("cyan" if tm.has_timing else "dim"),
         ),
         (f"  ({_format_timing_overview_note(tm, total_calls=t.calls)})", "dim"),
     )
@@ -745,15 +882,22 @@ def render_conversation_detail(
     c = detail.cost
     cost_line = Text.assemble(fmt_cost(c, prefix="~", bold=cost_detail))
     if cost_detail and c.has_priced:
+        per_call_part = (
+            f" · {fmt_usd_per_call_str(c.cost_per_call_usd)}/call" if c.cost_per_call_usd is not None else ""
+        )
         cost_line.append(
-            f"  ({fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · {fmt_usd(c.output_usd)} out)",
+            f"  ({fmt_usd(c.input_usd)} in · {fmt_usd(c.cache_read_usd)} cache · "
+            f"{fmt_usd(c.output_usd)} out{per_call_part})",
             style="dim",
         )
+    elif c.cost_per_call_usd is not None:
+        cost_line.append(f"  ({fmt_usd_per_call_str(c.cost_per_call_usd)}/call)", style="dim")
     if c.unpriced_calls > 0:
         cost_line.append(f"  ({c.unpriced_calls:,} unpriced call(s) excluded)", style="dim")
     meta.add_row("Est. API cost", cost_line)
     console.print(Panel(meta, title="Conversation Detail", border_style="blue", expand=False))
 
+    pooled = (tm.p50_model_seconds, tm.p90_model_seconds)
     if detail.by_model:
         render_models(
             console,
@@ -762,6 +906,8 @@ def render_conversation_detail(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
+            pooled_percentiles=pooled,
         )
     if detail.by_day:
         render_days(
@@ -771,6 +917,8 @@ def render_conversation_detail(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
+            pooled_percentiles=pooled,
         )
     if detail.subagents:
         render_conversations(
@@ -781,6 +929,7 @@ def render_conversation_detail(
             exact=exact,
             cost_detail=cost_detail,
             timing_detail=timing_detail,
+            speed_detail=speed_detail,
         )
 
 

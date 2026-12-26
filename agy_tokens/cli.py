@@ -30,12 +30,14 @@ from agy_tokens.queries import (
     QuotaWindowFilter,
     SortOrder,
     TimingTotals,
+    TokenTotals,
     query_by_conversation,
     query_by_day,
     query_by_model,
     query_by_project,
     query_conversation_detail,
     query_db_info,
+    query_overall_timing_percentiles,
     query_quota_overview,
     query_summary,
 )
@@ -91,6 +93,7 @@ def _csv_cost_headers(*, cost_detail: bool) -> list[str]:
             "est_output_cost_usd",
             "est_cost_usd",
             "unpriced_calls",
+            "est_cost_per_call_usd",
         ]
     return ["est_cost_usd"]
 
@@ -104,6 +107,7 @@ def _csv_cost_cells(cost: CostBreakdown, *, cost_detail: bool) -> list[object]:
             info["est_output_cost_usd"] if info["est_output_cost_usd"] is not None else "",
             info["est_cost_usd"] if info["est_cost_usd"] is not None else "",
             cost.unpriced_calls,
+            info["est_cost_per_call_usd"] if info["est_cost_per_call_usd"] is not None else "",
         ]
     return [info["est_cost_usd"] if info["est_cost_usd"] is not None else ""]
 
@@ -117,6 +121,9 @@ def _csv_timing_headers(*, timing_detail: bool) -> list[str]:
             "active_seconds",
             "timed_calls",
             "output_tokens_per_sec",
+            "avg_model_seconds",
+            "p50_model_seconds",
+            "p90_model_seconds",
         ]
     return []
 
@@ -132,12 +139,52 @@ def _csv_timing_cells(timing: TimingTotals, *, timing_detail: bool) -> list[obje
         info["active_seconds"],
         info["timed_calls"],
         info["output_tokens_per_sec"] if info["output_tokens_per_sec"] is not None else "",
+        info["avg_model_seconds"] if info["avg_model_seconds"] is not None else "",
+        info["p50_model_seconds"] if info["p50_model_seconds"] is not None else "",
+        info["p90_model_seconds"] if info["p90_model_seconds"] is not None else "",
     ]
 
 
-def _validate_detail_flags(*, costs: bool, timing: bool) -> None:
-    if costs and timing:
-        raise ValidationError("Use either --costs or --timing, not both.")
+def _csv_speed_headers(*, speed_detail: bool) -> list[str]:
+    if speed_detail:
+        return [
+            "timed_calls",
+            "avg_model_seconds",
+            "p50_model_seconds",
+            "p90_model_seconds",
+            "avg_output_per_call",
+            "est_cost_per_call_usd",
+            "output_tokens_per_sec",
+        ]
+    return []
+
+
+def _csv_speed_cells(
+    totals: TokenTotals,
+    cost: CostBreakdown,
+    timing: TimingTotals,
+    *,
+    speed_detail: bool,
+) -> list[object]:
+    if not speed_detail:
+        return []
+    t_info = timing.to_dict()
+    tok_info = totals.to_dict()
+    c_info = cost.to_dict()
+    return [
+        t_info["timed_calls"],
+        t_info["avg_model_seconds"] if t_info["avg_model_seconds"] is not None else "",
+        t_info["p50_model_seconds"] if t_info["p50_model_seconds"] is not None else "",
+        t_info["p90_model_seconds"] if t_info["p90_model_seconds"] is not None else "",
+        tok_info["avg_output_per_call"] if tok_info["avg_output_per_call"] is not None else "",
+        c_info["est_cost_per_call_usd"] if c_info["est_cost_per_call_usd"] is not None else "",
+        t_info["output_tokens_per_sec"] if t_info["output_tokens_per_sec"] is not None else "",
+    ]
+
+
+def _validate_detail_flags(*, costs: bool, timing: bool, speed: bool = False) -> None:
+    if sum(bool(flag) for flag in (costs, timing, speed)) > 1:
+        raise ValidationError("Use at most one of --costs, --timing, or --speed.")
 
 
 def _resolve_filter(
@@ -239,6 +286,10 @@ def summary(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -260,7 +311,7 @@ def summary(
     def _exec() -> None:
         if fmt == "csv":
             raise ValidationError("`summary` supports `--format table` or `--format json`.")
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -318,6 +369,7 @@ def summary(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
             )
 
     _run_guarded(_exec)
@@ -353,6 +405,10 @@ def days(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -372,7 +428,7 @@ def days(
     """Show token usage grouped by local calendar day."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         effective_days = last_days
         if not show_all and effective_days is None and since is None:
             effective_days = 14
@@ -392,6 +448,7 @@ def days(
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_day(conn, flt, by_model=by_model, pricing=pricing)
+            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
         finally:
             conn.close()
 
@@ -418,6 +475,7 @@ def days(
             )
             headers.extend(_csv_cost_headers(cost_detail=costs))
             headers.extend(_csv_timing_headers(timing_detail=timing))
+            headers.extend(_csv_speed_headers(speed_detail=speed))
             csv_rows = [
                 [
                     r.day,
@@ -432,6 +490,7 @@ def days(
                     r.totals.total_tokens,
                     *_csv_cost_cells(r.cost, cost_detail=costs),
                     *_csv_timing_cells(r.timing, timing_detail=timing),
+                    *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
                 ]
                 for r in rows
             ]
@@ -445,6 +504,8 @@ def days(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
+                pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
@@ -477,6 +538,10 @@ def models(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -496,7 +561,7 @@ def models(
     """Show token usage grouped by model."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -513,6 +578,7 @@ def models(
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_model(conn, flt, pricing=pricing)
+            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
         finally:
             conn.close()
 
@@ -542,6 +608,7 @@ def models(
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
                     *_csv_timing_headers(timing_detail=timing),
+                    *_csv_speed_headers(speed_detail=speed),
                 ],
                 [
                     [
@@ -555,6 +622,7 @@ def models(
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
                         *_csv_timing_cells(r.timing, timing_detail=timing),
+                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
                     ]
                     for r in rows
                 ],
@@ -567,6 +635,8 @@ def models(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
+                pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
@@ -599,6 +669,10 @@ def projects(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -618,7 +692,7 @@ def projects(
     """Show token usage grouped by Antigravity project."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -635,6 +709,7 @@ def projects(
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_project(conn, flt, pricing=pricing)
+            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
         finally:
             conn.close()
 
@@ -669,6 +744,7 @@ def projects(
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
                     *_csv_timing_headers(timing_detail=timing),
+                    *_csv_speed_headers(speed_detail=speed),
                 ],
                 [
                     [
@@ -685,6 +761,7 @@ def projects(
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
                         *_csv_timing_cells(r.timing, timing_detail=timing),
+                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
                     ]
                     for r in rows
                 ],
@@ -697,6 +774,8 @@ def projects(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
+                pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
@@ -738,6 +817,10 @@ def conversations(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -759,7 +842,7 @@ def conversations(
     def _exec() -> None:
         if limit < 0:
             raise ValidationError("--limit must be 0 or a positive integer.")
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -823,6 +906,7 @@ def conversations(
                     "total_tokens",
                     *_csv_cost_headers(cost_detail=costs),
                     *_csv_timing_headers(timing_detail=timing),
+                    *_csv_speed_headers(speed_detail=speed),
                 ],
                 [
                     [
@@ -842,6 +926,7 @@ def conversations(
                         r.totals.total_tokens,
                         *_csv_cost_cells(r.cost, cost_detail=costs),
                         *_csv_timing_cells(r.timing, timing_detail=timing),
+                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
                     ]
                     for r in rows
                 ],
@@ -856,6 +941,7 @@ def conversations(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
             )
 
     _run_guarded(_exec)
@@ -884,6 +970,10 @@ def show(
         bool,
         typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
     ] = False,
+    speed: Annotated[
+        bool,
+        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
+    ] = False,
     include_heavy_media_speed: Annotated[
         bool,
         typer.Option(
@@ -905,7 +995,7 @@ def show(
     def _exec() -> None:
         if fmt == "csv":
             raise ValidationError("`show` supports `--format table` or `--format json`.")
-        _validate_detail_flags(costs=costs, timing=timing)
+        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         tz_info = resolve_timezone(tz or cfg.timezone_name)
@@ -978,6 +1068,7 @@ def show(
                 exact=exact,
                 cost_detail=costs,
                 timing_detail=timing,
+                speed_detail=speed,
             )
 
     _run_guarded(_exec)

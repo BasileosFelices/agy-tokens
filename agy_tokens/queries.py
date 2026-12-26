@@ -1,6 +1,7 @@
 """SQLite aggregation queries for daily, model, project, and conversation reports."""
 
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -58,7 +59,12 @@ class TokenTotals:
         total_in = self.total_input
         return (self.cache_read / total_in * 100.0) if total_in > 0 else 0.0
 
-    def to_dict(self) -> dict[str, int | float]:
+    @property
+    def avg_output_per_call(self) -> float | None:
+        return (self.output / self.calls) if self.calls > 0 else None
+
+    def to_dict(self) -> dict[str, int | float | None]:
+        avg_out = self.avg_output_per_call
         return {
             "calls": self.calls,
             "uncached_input": self.uncached_input,
@@ -66,13 +72,14 @@ class TokenTotals:
             "total_input": self.total_input,
             "cache_hit_pct": round(self.cache_hit_pct, 2),
             "output": self.output,
+            "avg_output_per_call": round(avg_out, 1) if avg_out is not None else None,
             "total_tokens": self.total_tokens,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class TimingTotals:
-    """Aggregated model, tool, and mid-turn user-wait durations with cleaned output throughput."""
+    """Aggregated model, tool, and mid-turn user-wait durations with latency percentiles and throughput."""
 
     model_seconds: int = 0
     tool_seconds: int = 0
@@ -83,6 +90,8 @@ class TimingTotals:
     speed_output_tokens: int = 0
     speed_excluded_heavy_media_calls: int = 0
     speed_excluded_short_calls: int = 0
+    p50_model_seconds: float | None = None
+    p90_model_seconds: float | None = None
 
     @property
     def active_seconds(self) -> int:
@@ -93,11 +102,16 @@ class TimingTotals:
         return self.timed_calls > 0
 
     @property
+    def avg_model_seconds(self) -> float | None:
+        return (self.model_seconds / self.timed_calls) if self.timed_calls > 0 else None
+
+    @property
     def output_tokens_per_sec(self) -> float | None:
         return (self.speed_output_tokens / self.speed_model_seconds) if self.speed_model_seconds > 0 else None
 
     def to_dict(self) -> dict[str, int | float | None]:
         tps = self.output_tokens_per_sec
+        avg_sec = self.avg_model_seconds
         return {
             "model_seconds": self.model_seconds,
             "tool_seconds": self.tool_seconds,
@@ -109,6 +123,9 @@ class TimingTotals:
             "speed_output_tokens": self.speed_output_tokens,
             "speed_excluded_heavy_media_calls": self.speed_excluded_heavy_media_calls,
             "speed_excluded_short_calls": self.speed_excluded_short_calls,
+            "avg_model_seconds": round(avg_sec, 1) if avg_sec is not None else None,
+            "p50_model_seconds": round(self.p50_model_seconds, 1) if self.p50_model_seconds is not None else None,
+            "p90_model_seconds": round(self.p90_model_seconds, 1) if self.p90_model_seconds is not None else None,
             "output_tokens_per_sec": round(tps, 1) if tps is not None else None,
         }
 
@@ -422,7 +439,86 @@ def _timing_row_sql(conn: sqlite3.Connection, alias: str = "i") -> str:
     return f"{alias}.model_seconds, {alias}.tool_seconds, {alias}.user_wait_seconds, {heavy_expr}"
 
 
-def _timing_from_row(row: sqlite3.Row) -> TimingTotals:
+def compute_percentile(sorted_values: Sequence[int], quantile: float) -> float | None:
+    """Compute linear-interpolated percentile (R-7 / `PERCENTILE_CONT`) over a sorted sequence."""
+    n = len(sorted_values)
+    if n == 0:
+        return None
+    q = min(max(quantile, 0.0), 1.0)
+    pos = (n - 1) * q
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_values[lo])
+    frac = pos - lo
+    return sorted_values[lo] + frac * (sorted_values[hi] - sorted_values[lo])
+
+
+def _percentiles_from_durations(durations: Sequence[int]) -> tuple[float | None, float | None]:
+    if not durations:
+        return (None, None)
+    ordered = sorted(durations)
+    return (compute_percentile(ordered, 0.50), compute_percentile(ordered, 0.90))
+
+
+def _query_grouped_percentiles(
+    conn: sqlite3.Connection,
+    *,
+    group_expr: str,
+    where_sql: str,
+    params: Sequence[object],
+) -> dict[str, tuple[float | None, float | None]]:
+    if not has_invocation_timing_columns(conn):
+        return {}
+    cond = f"{where_sql} AND i.model_seconds IS NOT NULL" if where_sql else "WHERE i.model_seconds IS NOT NULL"
+    sql = f"""
+        SELECT {group_expr} AS grp, i.model_seconds AS sec
+        FROM invocations i
+        JOIN conversations c ON c.conversation_id = i.conversation_id
+        LEFT JOIN projects p ON p.project_id = c.project_id
+        {cond}
+    """  # noqa: S608
+    buckets: dict[str, list[int]] = {}
+    for row in conn.execute(sql, params):
+        buckets.setdefault(str(row["grp"]), []).append(int(row["sec"]))
+    return {grp: _percentiles_from_durations(vals) for grp, vals in buckets.items()}
+
+
+def _query_overall_percentiles(
+    conn: sqlite3.Connection,
+    *,
+    where_sql: str,
+    params: Sequence[object],
+) -> tuple[float | None, float | None]:
+    if not has_invocation_timing_columns(conn):
+        return (None, None)
+    cond = f"{where_sql} AND i.model_seconds IS NOT NULL" if where_sql else "WHERE i.model_seconds IS NOT NULL"
+    sql = f"""
+        SELECT i.model_seconds AS sec
+        FROM invocations i
+        JOIN conversations c ON c.conversation_id = i.conversation_id
+        LEFT JOIN projects p ON p.project_id = c.project_id
+        {cond}
+    """  # noqa: S608
+    vals = [int(row["sec"]) for row in conn.execute(sql, params)]
+    return _percentiles_from_durations(vals)
+
+
+def query_overall_timing_percentiles(
+    conn: sqlite3.Connection,
+    flt: QueryFilter,
+) -> tuple[float | None, float | None]:
+    """Compute exact pooled `(p50_model_seconds, p90_model_seconds)` across all matching timed calls."""
+    where_sql, params = _build_where(flt)
+    return _query_overall_percentiles(conn, where_sql=where_sql, params=params)
+
+
+def _timing_from_row(
+    row: sqlite3.Row,
+    *,
+    p50_model_seconds: float | None = None,
+    p90_model_seconds: float | None = None,
+) -> TimingTotals:
     return TimingTotals(
         model_seconds=int(row["model_seconds"] or 0),
         tool_seconds=int(row["tool_seconds"] or 0),
@@ -433,6 +529,8 @@ def _timing_from_row(row: sqlite3.Row) -> TimingTotals:
         speed_output_tokens=int(row["speed_output_tokens"] or 0),
         speed_excluded_heavy_media_calls=int(row["speed_excluded_heavy_media_calls"] or 0),
         speed_excluded_short_calls=int(row["speed_excluded_short_calls"] or 0),
+        p50_model_seconds=p50_model_seconds,
+        p90_model_seconds=p90_model_seconds,
     )
 
 
@@ -445,6 +543,7 @@ def _accumulate_timing_row(
     row: sqlite3.Row,
     *,
     output: int,
+    durations: list[int] | None = None,
     include_heavy_media_speed: bool = False,
     include_short_calls_speed: bool = False,
 ) -> None:
@@ -456,6 +555,8 @@ def _accumulate_timing_row(
         m_val = int(m_sec)
         acc[0] += m_val
         acc[3] += 1
+        if durations is not None:
+            durations.append(m_val)
         if m_val > 0:
             acc[4] += output
             if not include_heavy_media_speed and is_heavy:
@@ -471,7 +572,8 @@ def _accumulate_timing_row(
         acc[2] += int(w_sec)
 
 
-def _timing_from_acc(acc: list[int]) -> TimingTotals:
+def _timing_from_acc(acc: list[int], *, durations: Sequence[int] | None = None) -> TimingTotals:
+    p50, p90 = _percentiles_from_durations(durations) if durations else (None, None)
     return TimingTotals(
         model_seconds=acc[0],
         tool_seconds=acc[1],
@@ -482,11 +584,18 @@ def _timing_from_acc(acc: list[int]) -> TimingTotals:
         speed_output_tokens=acc[6],
         speed_excluded_heavy_media_calls=acc[7],
         speed_excluded_short_calls=acc[8],
+        p50_model_seconds=p50,
+        p90_model_seconds=p90,
     )
 
 
-def sum_timings(items: Sequence[TimingTotals]) -> TimingTotals:
-    """Sum a sequence of `TimingTotals`."""
+def sum_timings(
+    items: Sequence[TimingTotals],
+    *,
+    p50_model_seconds: float | None = None,
+    p90_model_seconds: float | None = None,
+) -> TimingTotals:
+    """Sum additive fields of `TimingTotals` (non-additive percentiles default to `None`)."""
     return TimingTotals(
         model_seconds=sum(t.model_seconds for t in items),
         tool_seconds=sum(t.tool_seconds for t in items),
@@ -497,6 +606,8 @@ def sum_timings(items: Sequence[TimingTotals]) -> TimingTotals:
         speed_output_tokens=sum(t.speed_output_tokens for t in items),
         speed_excluded_heavy_media_calls=sum(t.speed_excluded_heavy_media_calls for t in items),
         speed_excluded_short_calls=sum(t.speed_excluded_short_calls for t in items),
+        p50_model_seconds=p50_model_seconds,
+        p90_model_seconds=p90_model_seconds,
     )
 
 
@@ -565,6 +676,7 @@ def query_by_day(
     buckets: dict[tuple[date, str | None], list[int]] = {}
     cost_buckets: dict[tuple[date, str | None], list[float]] = {}
     timing_buckets: dict[tuple[date, str | None], list[int]] = {}
+    duration_buckets: dict[tuple[date, str | None], list[int]] = {}
     for row in conn.execute(sql, params):
         local_day = to_local_date(row["created_at"], flt.tz)
         model_str = str(row["model"])
@@ -579,6 +691,8 @@ def query_by_day(
             cost_buckets[key] = c_acc
             t_acc = _new_timing_acc()
             timing_buckets[key] = t_acc
+            d_acc: list[int] = []
+            duration_buckets[key] = d_acc
         else:
             acc[0] += 1
             acc[1] += uncached
@@ -586,6 +700,7 @@ def query_by_day(
             acc[3] += output
             c_acc = cost_buckets[key]
             t_acc = timing_buckets[key]
+            d_acc = duration_buckets[key]
         _accumulate_cost(
             c_acc,
             catalog.estimate_tokens(model_str, calls=1, uncached_input=uncached, cache_read=cached, output=output),
@@ -594,6 +709,7 @@ def query_by_day(
             t_acc,
             row,
             output=output,
+            durations=d_acc,
             include_heavy_media_speed=flt.include_heavy_media_speed,
             include_short_calls_speed=flt.include_short_calls_speed,
         )
@@ -610,7 +726,10 @@ def query_by_day(
                 model=model_name,
                 totals=TokenTotals(calls=acc[0], uncached_input=acc[1], cache_read=acc[2], output=acc[3]),
                 cost=_cost_from_acc(cost_buckets[(local_day, model_name)]),
-                timing=_timing_from_acc(timing_buckets[(local_day, model_name)]),
+                timing=_timing_from_acc(
+                    timing_buckets[(local_day, model_name)],
+                    durations=duration_buckets[(local_day, model_name)],
+                ),
             ),
         )
     return rows
@@ -645,8 +764,12 @@ def query_by_model(
         GROUP BY i.model
         ORDER BY (SUM(i.uncached_input_tokens) + SUM(i.cache_read_tokens) + SUM(i.output_tokens)) DESC
     """  # noqa: S608
+    raw_rows = conn.execute(sql, params).fetchall()
+    if not raw_rows:
+        return []
+    pct_by_model = _query_grouped_percentiles(conn, group_expr="i.model", where_sql=where_sql, params=params)
     rows: list[ModelRow] = []
-    for row in conn.execute(sql, params):
+    for row in raw_rows:
         model_name = str(row["model"])
         totals = _totals_from_row(row)
         rate = catalog.resolve(model_name)
@@ -657,13 +780,14 @@ def query_by_model(
             cache_read=totals.cache_read,
             output=totals.output,
         )
+        p50, p90 = pct_by_model.get(model_name, (None, None))
         rows.append(
             ModelRow(
                 model=model_name,
                 totals=totals,
                 cost=cost,
                 matched_rate=rate,
-                timing=_timing_from_row(row),
+                timing=_timing_from_row(row, p50_model_seconds=p50, p90_model_seconds=p90),
             ),
         )
     return rows
@@ -736,6 +860,8 @@ def query_by_project(
             ),
         )
 
+    pct_by_project = _query_grouped_percentiles(conn, group_expr=pid_expr, where_sql=where_sql, params=params)
+
     return [
         ProjectRow(
             project_id=str(row["project_id"]),
@@ -748,7 +874,11 @@ def query_by_project(
                 if str(row["project_id"]) in cost_by_project
                 else CostBreakdown()
             ),
-            timing=_timing_from_row(row),
+            timing=_timing_from_row(
+                row,
+                p50_model_seconds=pct_by_project.get(str(row["project_id"]), (None, None))[0],
+                p90_model_seconds=pct_by_project.get(str(row["project_id"]), (None, None))[1],
+            ),
         )
         for row in raw_rows
     ]
@@ -879,6 +1009,8 @@ def query_by_conversation(
             ),
         )
 
+    pct_by_conv = _query_grouped_percentiles(conn, group_expr=key_col, where_sql=cost_where, params=cost_params)
+
     return [
         ConversationRow(
             conversation_id=str(row["conv_id"]),
@@ -894,7 +1026,11 @@ def query_by_conversation(
                 if str(row["conv_id"]) in cost_by_conv
                 else CostBreakdown()
             ),
-            timing=_timing_from_row(row),
+            timing=_timing_from_row(
+                row,
+                p50_model_seconds=pct_by_conv.get(str(row["conv_id"]), (None, None))[0],
+                p90_model_seconds=pct_by_conv.get(str(row["conv_id"]), (None, None))[1],
+            ),
         )
         for row in raw_rows
     ]
@@ -937,7 +1073,8 @@ def query_summary(
     """  # noqa: S608
     row = conn.execute(sql, params).fetchone()
     totals = _totals_from_row(row)
-    timing = _timing_from_row(row)
+    p50, p90 = _query_overall_percentiles(conn, where_sql=where_sql, params=params)
+    timing = _timing_from_row(row, p50_model_seconds=p50, p90_model_seconds=p90)
     all_models = query_by_model(conn, flt, pricing=catalog)
     summary_cost = sum_costs([m.cost for m in all_models])
     top_models = tuple(all_models[:top_n])
@@ -1023,6 +1160,21 @@ def _query_subagent_rows(
             ),
         )
 
+    sub_pcts: dict[str, tuple[float | None, float | None]] = {}
+    if has_invocation_timing_columns(conn):
+        sub_durs: dict[str, list[int]] = {}
+        for drow in conn.execute(
+            """
+            SELECT c.conversation_id AS grp, i.model_seconds AS sec
+            FROM invocations i
+            JOIN conversations c ON c.conversation_id = i.conversation_id
+            WHERE c.root_conversation_id = ? AND c.conversation_id != ? AND i.model_seconds IS NOT NULL
+            """,
+            (root_id, conv_id),
+        ):
+            sub_durs.setdefault(str(drow["grp"]), []).append(int(drow["sec"]))
+        sub_pcts = {grp: _percentiles_from_durations(vals) for grp, vals in sub_durs.items()}
+
     return [
         ConversationRow(
             conversation_id=str(r["conversation_id"]),
@@ -1038,10 +1190,91 @@ def _query_subagent_rows(
                 if str(r["conversation_id"]) in sub_costs
                 else CostBreakdown()
             ),
-            timing=_timing_from_row(r),
+            timing=_timing_from_row(
+                r,
+                p50_model_seconds=sub_pcts.get(str(r["conversation_id"]), (None, None))[0],
+                p90_model_seconds=sub_pcts.get(str(r["conversation_id"]), (None, None))[1],
+            ),
         )
         for r in raw_subs
     ]
+
+
+def _query_conversation_day_and_durations(
+    conn: sqlite3.Connection,
+    *,
+    scope_clause: str,
+    scope_param: str,
+    tz: tzinfo,
+    catalog: PricingCatalog,
+    include_heavy_media_speed: bool,
+    include_short_calls_speed: bool,
+) -> tuple[list[DayRow], dict[str, list[int]], list[int]]:
+    timing_cols = _timing_row_sql(conn, "i")
+    day_buckets: dict[date, list[int]] = {}
+    day_cost_buckets: dict[date, list[float]] = {}
+    day_timing_buckets: dict[date, list[int]] = {}
+    day_duration_buckets: dict[date, list[int]] = {}
+    model_duration_buckets: dict[str, list[int]] = {}
+    all_durations: list[int] = []
+    for r in conn.execute(
+        f"""
+        SELECT i.created_at, i.model, i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens,
+               {timing_cols}
+        FROM invocations i
+        JOIN conversations c ON c.conversation_id = i.conversation_id
+        WHERE {scope_clause}
+        """,  # noqa: S608
+        (scope_param,),
+    ):
+        local_day = to_local_date(r["created_at"], tz)
+        model_str = str(r["model"])
+        uncached = int(r["uncached_input_tokens"])
+        cached = int(r["cache_read_tokens"])
+        output = int(r["output_tokens"])
+        acc = day_buckets.setdefault(local_day, [0, 0, 0, 0])
+        acc[0] += 1
+        acc[1] += uncached
+        acc[2] += cached
+        acc[3] += output
+        c_acc = day_cost_buckets.setdefault(local_day, [0.0, 0.0, 0.0, 0.0, 0.0])
+        _accumulate_cost(
+            c_acc,
+            catalog.estimate_tokens(
+                model_str,
+                calls=1,
+                uncached_input=uncached,
+                cache_read=cached,
+                output=output,
+            ),
+        )
+        t_acc = day_timing_buckets.setdefault(local_day, _new_timing_acc())
+        d_acc = day_duration_buckets.setdefault(local_day, [])
+        _accumulate_timing_row(
+            t_acc,
+            r,
+            output=output,
+            durations=d_acc,
+            include_heavy_media_speed=include_heavy_media_speed,
+            include_short_calls_speed=include_short_calls_speed,
+        )
+        if r["model_seconds"] is not None:
+            m_sec = int(r["model_seconds"])
+            all_durations.append(m_sec)
+            model_duration_buckets.setdefault(model_str, []).append(m_sec)
+
+    day_rows = [
+        DayRow(
+            day=d.isoformat(),
+            weekday=d.strftime("%a"),
+            model=None,
+            totals=TokenTotals(calls=acc[0], uncached_input=acc[1], cache_read=acc[2], output=acc[3]),
+            cost=_cost_from_acc(day_cost_buckets[d]),
+            timing=_timing_from_acc(day_timing_buckets[d], durations=day_duration_buckets[d]),
+        )
+        for d, acc in sorted(day_buckets.items())
+    ]
+    return day_rows, model_duration_buckets, all_durations
 
 
 def query_conversation_detail(
@@ -1102,7 +1335,6 @@ def query_conversation_detail(
         include_heavy_media_speed=include_heavy_media_speed,
         include_short_calls_speed=include_short_calls_speed,
     )
-    timing_cols = _timing_row_sql(conn, "i")
 
     total_row = conn.execute(
         f"""
@@ -1117,6 +1349,16 @@ def query_conversation_detail(
         """,  # noqa: S608
         (scope_param,),
     ).fetchone()
+
+    day_rows, model_duration_buckets, all_durations = _query_conversation_day_and_durations(
+        conn,
+        scope_clause=scope_clause,
+        scope_param=scope_param,
+        tz=tz,
+        catalog=catalog,
+        include_heavy_media_speed=include_heavy_media_speed,
+        include_short_calls_speed=include_short_calls_speed,
+    )
 
     model_rows: list[ModelRow] = []
     for r in conn.execute(
@@ -1145,71 +1387,19 @@ def query_conversation_detail(
             cache_read=m_totals.cache_read,
             output=m_totals.output,
         )
+        m_p50, m_p90 = _percentiles_from_durations(model_duration_buckets.get(model_name, ()))
         model_rows.append(
             ModelRow(
                 model=model_name,
                 totals=m_totals,
                 cost=m_cost,
                 matched_rate=m_rate,
-                timing=_timing_from_row(r),
+                timing=_timing_from_row(r, p50_model_seconds=m_p50, p90_model_seconds=m_p90),
             ),
         )
 
     total_cost = sum_costs([m.cost for m in model_rows])
-
-    day_buckets: dict[date, list[int]] = {}
-    day_cost_buckets: dict[date, list[float]] = {}
-    day_timing_buckets: dict[date, list[int]] = {}
-    for r in conn.execute(
-        f"""
-        SELECT i.created_at, i.model, i.uncached_input_tokens, i.cache_read_tokens, i.output_tokens,
-               {timing_cols}
-        FROM invocations i
-        JOIN conversations c ON c.conversation_id = i.conversation_id
-        WHERE {scope_clause}
-        """,  # noqa: S608
-        (scope_param,),
-    ):
-        local_day = to_local_date(r["created_at"], tz)
-        uncached = int(r["uncached_input_tokens"])
-        cached = int(r["cache_read_tokens"])
-        output = int(r["output_tokens"])
-        acc = day_buckets.setdefault(local_day, [0, 0, 0, 0])
-        acc[0] += 1
-        acc[1] += uncached
-        acc[2] += cached
-        acc[3] += output
-        c_acc = day_cost_buckets.setdefault(local_day, [0.0, 0.0, 0.0, 0.0, 0.0])
-        _accumulate_cost(
-            c_acc,
-            catalog.estimate_tokens(
-                str(r["model"]),
-                calls=1,
-                uncached_input=uncached,
-                cache_read=cached,
-                output=output,
-            ),
-        )
-        t_acc = day_timing_buckets.setdefault(local_day, _new_timing_acc())
-        _accumulate_timing_row(
-            t_acc,
-            r,
-            output=output,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
-        )
-
-    day_rows = [
-        DayRow(
-            day=d.isoformat(),
-            weekday=d.strftime("%a"),
-            model=None,
-            totals=TokenTotals(calls=acc[0], uncached_input=acc[1], cache_read=acc[2], output=acc[3]),
-            cost=_cost_from_acc(day_cost_buckets[d]),
-            timing=_timing_from_acc(day_timing_buckets[d]),
-        )
-        for d, acc in sorted(day_buckets.items())
-    ]
+    total_p50, total_p90 = _percentiles_from_durations(all_durations)
 
     subagent_rows = (
         _query_subagent_rows(
@@ -1241,7 +1431,7 @@ def query_conversation_detail(
         by_day=tuple(day_rows),
         subagents=tuple(subagent_rows),
         cost=total_cost,
-        timing=_timing_from_row(total_row),
+        timing=_timing_from_row(total_row, p50_model_seconds=total_p50, p90_model_seconds=total_p90),
     )
 
 
@@ -1498,6 +1688,7 @@ def _aggregate_cycle_usage(
 ) -> tuple[TokenTotals, CostBreakdown, TimingTotals, int]:
     by_model: dict[str, list[int]] = {}
     timing_acc = _new_timing_acc()
+    durations: list[int] = []
     unattributed = 0
     for inv in rows:
         ts = str(inv["created_at"])
@@ -1519,7 +1710,7 @@ def _aggregate_cycle_usage(
         acc[1] += int(inv["uncached_input_tokens"])
         acc[2] += int(inv["cache_read_tokens"])
         acc[3] += output
-        _accumulate_timing_row(timing_acc, inv, output=output)
+        _accumulate_timing_row(timing_acc, inv, output=output, durations=durations)
 
     calls = 0
     unc = 0
@@ -1541,7 +1732,7 @@ def _aggregate_cycle_usage(
             ),
         )
     totals = TokenTotals(calls=calls, uncached_input=unc, cache_read=cache, output=out)
-    return totals, sum_costs(costs), _timing_from_acc(timing_acc), unattributed
+    return totals, sum_costs(costs), _timing_from_acc(timing_acc, durations=durations), unattributed
 
 
 def query_quota_cycles(

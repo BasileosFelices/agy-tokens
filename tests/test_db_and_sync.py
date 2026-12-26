@@ -365,6 +365,9 @@ def test_schema_v2_migration_adds_timing_columns_and_clears_sync_state(tmp_path:
         rows = query_by_model(ro, QueryFilter(tz=UTC))
         assert len(rows) == 1
         assert rows[0].timing.timed_calls == 0
+        assert rows[0].timing.avg_model_seconds is None
+        assert rows[0].timing.p50_model_seconds is None
+        assert rows[0].timing.p90_model_seconds is None
     finally:
         ro.close()
 
@@ -422,3 +425,215 @@ def test_stop_hook_timing_survives_forced_resync(tmp_path: Path) -> None:
         assert models[0].timing.output_tokens_per_sec == pytest.approx(50.0)
     finally:
         conn.close()
+
+
+def test_percentile_math_and_sum_timings() -> None:
+    from agy_tokens.queries import TimingTotals, compute_percentile, sum_timings  # noqa: PLC0415
+
+    assert compute_percentile([], 0.5) is None
+    assert compute_percentile([7], 0.5) == pytest.approx(7.0)
+    assert compute_percentile([7], 0.9) == pytest.approx(7.0)
+    assert compute_percentile([0, 2, 4, 6], 0.5) == pytest.approx(3.0)
+    assert compute_percentile([2, 4, 6, 8, 100], 0.5) == pytest.approx(6.0)
+    assert compute_percentile([2, 4, 6, 8, 100], 0.9) == pytest.approx(63.2)
+
+    t1 = TimingTotals(model_seconds=10, timed_calls=2, p50_model_seconds=4.0, p90_model_seconds=9.0)
+    t2 = TimingTotals(model_seconds=50, timed_calls=2, p50_model_seconds=20.0, p90_model_seconds=30.0)
+    combined = sum_timings([t1, t2])
+    assert combined.avg_model_seconds == pytest.approx(15.0)
+    assert combined.p50_model_seconds is None
+    assert combined.p90_model_seconds is None
+
+
+def test_per_call_latency_percentiles_and_verbosity_across_queries(tmp_path: Path) -> None:
+    from agy_tokens.db import ConversationUpsert, upsert_conversation, upsert_invocations, write_transaction  # noqa: PLC0415
+    from agy_tokens.queries import (  # noqa: PLC0415
+        query_by_conversation,
+        query_by_day,
+        query_by_project,
+        query_conversation_detail,
+        query_overall_timing_percentiles,
+        query_summary,
+    )
+    from agy_tokens.transcript import InvocationRecord  # noqa: PLC0415
+
+    db_path = tmp_path / "usage.db"
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="conv-root",
+                    project_id="proj-1",
+                    project_name="Demo",
+                    title="Root",
+                ),
+            )
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id="conv-sub",
+                    root_conversation_id="conv-root",
+                    parent_conversation_id="conv-root",
+                    project_id="proj-1",
+                    project_name="Demo",
+                    title="Sub",
+                ),
+            )
+            # neon: timed durations [0, 4, 8, 12, 100] (incl. 0s fast call & heavy media 100s) + 1 untimed call
+            # p50 = 8.0, p90 = 64.8, avg = 24.8, out/call = 4200 / 6 = 700.0
+            upsert_invocations(
+                conn,
+                [
+                    InvocationRecord(
+                        "conv-root",
+                        1,
+                        "2026-12-19T10:00:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        100,
+                        model_seconds=0,
+                        tool_seconds=1,
+                        user_wait_seconds=0,
+                    ),
+                    InvocationRecord(
+                        "conv-root",
+                        2,
+                        "2026-12-19T10:01:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        600,
+                        model_seconds=4,
+                        tool_seconds=1,
+                        user_wait_seconds=0,
+                    ),
+                    InvocationRecord(
+                        "conv-root",
+                        3,
+                        "2026-12-19T10:02:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        800,
+                        model_seconds=8,
+                        tool_seconds=1,
+                        user_wait_seconds=0,
+                    ),
+                    InvocationRecord(
+                        "conv-root",
+                        4,
+                        "2026-12-19T10:03:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        1000,
+                        model_seconds=12,
+                        tool_seconds=1,
+                        user_wait_seconds=0,
+                    ),
+                    InvocationRecord(
+                        "conv-root",
+                        5,
+                        "2026-12-19T10:04:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        1200,
+                        model_seconds=100,
+                        tool_seconds=1,
+                        user_wait_seconds=0,
+                        has_heavy_media=True,
+                    ),
+                    InvocationRecord(
+                        "conv-root",
+                        6,
+                        "2026-12-19T10:05:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-4-neon-high",
+                        1000,
+                        0,
+                        500,
+                        model_seconds=None,
+                        tool_seconds=None,
+                        user_wait_seconds=None,
+                    ),
+                    # subagent with helium: durations [2, 6] -> p50=4.0, p90=5.6, avg=4.0
+                    InvocationRecord(
+                        "conv-sub",
+                        1,
+                        "2026-12-19T11:00:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-helium-high",
+                        500,
+                        0,
+                        300,
+                        model_seconds=2,
+                        tool_seconds=0,
+                        user_wait_seconds=0,
+                    ),
+                    InvocationRecord(
+                        "conv-sub",
+                        2,
+                        "2026-12-19T11:01:00Z",
+                        "PLANNER_RESPONSE",
+                        "gemini-helium-high",
+                        500,
+                        0,
+                        700,
+                        model_seconds=6,
+                        tool_seconds=0,
+                        user_wait_seconds=0,
+                    ),
+                ],
+            )
+    finally:
+        conn.close()
+
+    ro = open_db(db_path, readonly=True)
+    try:
+        flt = QueryFilter(tz=UTC)
+        models = {m.model: m for m in query_by_model(ro, flt)}
+        neon = models["gemini-4-neon-high"]
+        assert (neon.timing.timed_calls, neon.timing.avg_model_seconds) == (5, pytest.approx(24.8))
+        assert (neon.timing.p50_model_seconds, neon.timing.p90_model_seconds) == (
+            pytest.approx(8.0),
+            pytest.approx(64.8),
+        )
+        assert neon.totals.avg_output_per_call == pytest.approx(700.0)
+        assert neon.cost.cost_per_call_usd is not None
+        assert neon.timing.output_tokens_per_sec == pytest.approx(100.0)
+
+        helium = models["gemini-helium-high"]
+        assert (helium.timing.p50_model_seconds, helium.timing.p90_model_seconds) == (
+            pytest.approx(4.0),
+            pytest.approx(5.6),
+        )
+        assert helium.totals.avg_output_per_call == pytest.approx(500.0)
+
+        # Pooled across all 7 timed calls: [0, 2, 4, 6, 8, 12, 100] -> p50=6.0, p90=47.2
+        expected_pooled = (pytest.approx(6.0), pytest.approx(47.2))
+        assert query_overall_timing_percentiles(ro, flt) == expected_pooled
+        for timing in (
+            query_summary(ro, flt).timing,
+            query_by_day(ro, flt)[0].timing,
+            query_by_project(ro, flt)[0].timing,
+            query_by_conversation(ro, flt, rollup_subagents=True)[0].timing,
+        ):
+            assert (timing.p50_model_seconds, timing.p90_model_seconds) == expected_pooled
+
+        detail = query_conversation_detail(ro, "conv-root", tz=UTC, rollup_subagents=True)
+        assert (detail.timing.p50_model_seconds, detail.timing.p90_model_seconds) == expected_pooled
+        assert (detail.subagents[0].timing.p50_model_seconds, detail.subagents[0].timing.p90_model_seconds) == (
+            pytest.approx(4.0),
+            pytest.approx(5.6),
+        )
+    finally:
+        ro.close()

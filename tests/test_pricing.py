@@ -92,6 +92,8 @@ def test_cost_estimation_math_and_coverage() -> None:
     assert c.cache_read_usd == pytest.approx(0.3)
     assert c.output_usd == pytest.approx(7.5)
     assert c.total_usd == pytest.approx(10.8)
+    assert c.cost_per_call_usd == pytest.approx(5.4)
+    assert c.to_dict()["est_cost_per_call_usd"] == pytest.approx(5.4)
     assert c.priced_calls == 2
     assert c.unpriced_calls == 0
     assert not c.is_partial
@@ -99,8 +101,16 @@ def test_cost_estimation_math_and_coverage() -> None:
 
     unp = catalog.estimate_tokens("unknown", calls=3, uncached_input=1000, cache_read=0, output=100)
     assert unp.is_unpriced
+    assert unp.cost_per_call_usd is None
     assert unp.to_dict()["est_cost_usd"] is None
+    assert unp.to_dict()["est_cost_per_call_usd"] is None
     assert unp.unpriced_calls == 3
+
+    # Mixed priced + unpriced row divides $/call by priced_calls only.
+    mixed = pricing_mod.sum_costs([c, unp])
+    assert mixed.is_partial
+    assert mixed.cost_per_call_usd == pytest.approx(5.4)
+    assert mixed.to_dict()["est_cost_per_call_usd"] == pytest.approx(5.4)
 
 
 def test_parse_openrouter_models_filters_and_normalizes() -> None:
