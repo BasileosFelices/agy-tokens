@@ -856,6 +856,12 @@ def export_snapshot(
     store: SnapshotStore | None = None,
 ) -> ExportReport:
     """Export the local SQLite database into a snapshot file or remote/local store."""
+    if not sync_config.mode.allows_export:
+        raise ValidationError(
+            f"Snapshot export is disabled because sync mode is `{sync_config.mode.value}`. "
+            "Update `mode` in sync.json or override once with `AGY_TOKENS_SYNC_MODE=bidirectional`.",
+        )
+
     if output_path is not None and (target_override is not None or store is not None):
         raise ValidationError("Use either --output or --target, not both.")
 
@@ -969,6 +975,22 @@ def _collect_local_source_blobs(
     return (blobs, skipped_self)
 
 
+def _collect_store_blobs(
+    store: SnapshotStore,
+    *,
+    self_device_id: str,
+    include_self: bool,
+) -> tuple[list[tuple[str, bytes]], int]:
+    blobs: list[tuple[str, bytes]] = []
+    skipped_self = 0
+    for obj in store.list_snapshots():
+        if not include_self and obj.device_id == self_device_id:
+            skipped_self += 1
+            continue
+        blobs.append((f"{store.display_target}/{obj.name}", store.get(obj.key)))
+    return (blobs, skipped_self)
+
+
 def merge_snapshots(
     config: AppConfig,
     sync_config: SyncConfig,
@@ -980,6 +1002,12 @@ def merge_snapshots(
     store: SnapshotStore | None = None,
 ) -> MergeReport:
     """Load and idempotently merge one or more snapshots from local files/dirs or a store."""
+    if not sync_config.mode.allows_import:
+        raise ValidationError(
+            f"Snapshot merge is disabled because sync mode is `{sync_config.mode.value}`. "
+            "Update `mode` in sync.json or override once with `AGY_TOKENS_SYNC_MODE=bidirectional`.",
+        )
+
     if sources and (target_override is not None or store is not None):
         raise ValidationError("Pass either explicit snapshot paths or --target, not both.")
 
@@ -993,14 +1021,11 @@ def merge_snapshots(
     else:
         resolved_store = store or open_snapshot_store(sync_config, target_override=target_override)
         import_target = resolved_store.display_target
-        blobs = []
-        skipped_self = 0
-        for obj in resolved_store.list_snapshots():
-            if not include_self and obj.device_id == sync_config.device_id:
-                skipped_self += 1
-                continue
-            label = f"{resolved_store.display_target}/{obj.name}"
-            blobs.append((label, resolved_store.get(obj.key)))
+        blobs, skipped_self = _collect_store_blobs(
+            resolved_store,
+            self_device_id=sync_config.device_id,
+            include_self=include_self,
+        )
 
     if not blobs:
         if not dry_run:

@@ -14,7 +14,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from agy_tokens.config import SyncConfig
+from agy_tokens.config import SyncConfig, SyncMode
 from agy_tokens.db import RemoteSyncStatus
 from agy_tokens.pricing import CostBreakdown, ModelRate, PricingCatalog, sum_costs
 from agy_tokens.queries import (
@@ -839,13 +839,23 @@ def render_conversation_detail(
 
 
 def _format_sync_info(sync_config: SyncConfig) -> Text:
+    mode_style = "dim" if sync_config.mode is SyncMode.BIDIRECTIONAL else "yellow"
+    mode_text = Text(sync_config.mode.value, style=mode_style)
     if not sync_config.target:
-        return Text(
-            f"not configured (create {sync_config.config_path} or set AGY_TOKENS_SYNC_TARGET)",
-            style="dim",
-        )
+        line = Text("not configured", style="dim")
+        if sync_config.mode is not SyncMode.BIDIRECTIONAL:
+            line.append(" · ", style="dim")
+            line.append(mode_text)
+        line.append(f" (create {sync_config.config_path} or set AGY_TOKENS_SYNC_TARGET)", style="dim")
+        return line
     enc_text = Text("encrypted", style="green") if sync_config.has_encryption_key else Text("plaintext", style="dim")
-    sync_line = Text.assemble(sync_config.target, f" · device: {sync_config.device_id} · ", enc_text)
+    sync_line = Text.assemble(
+        sync_config.target,
+        f" · device: {sync_config.device_id} · ",
+        mode_text,
+        " · ",
+        enc_text,
+    )
     if sync_config.redact_titles:
         sync_line.append(" · titles redacted", style="dim")
     if sync_config.config_exists:

@@ -141,6 +141,7 @@ Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-t
 ```json
 {
   "target": "s3://my-agy-tokens-bucket/snapshots",
+  "mode": "bidirectional",
   "s3": {
     "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
     "region": "auto",
@@ -153,6 +154,7 @@ Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-t
 ```
 
 - `target` accepts either an `s3://<bucket>[/<prefix>]` URI (Cloudflare R2, AWS S3, MinIO, Backblaze B2, DigitalOcean Spaces) or a local/synced directory path (e.g. OneDrive, iCloud Drive, Syncthing).
+- `mode` controls sync direction for this machine (`"bidirectional"` by default, `"export-only"`, or `"import-only"`). In `"export-only"` mode (useful on external/secondary machines), `sync --remote` skips importing and only exports, while `snapshot merge` is blocked (including explicit local files and `--dry-run`). Symmetrically, `"import-only"` skips export during `sync --remote` and blocks `snapshot export`. For an intentional one-off override, set `AGY_TOKENS_SYNC_MODE=bidirectional`.
 - `encryption_key` accepts either a `base64:<32-byte-key>` (direct AES-256-GCM) or any passphrase (derived via `scrypt`). You can also use `"encryption_key_file"` pointing to a `chmod 600` file. When configured, `snapshot export` encrypts automatically unless `--no-encrypt` is passed, and `snapshot merge` auto-detects encrypted snapshots.
 - Restrict permissions on `sync.json` (`chmod 600 sync.json`).
 
@@ -162,6 +164,7 @@ Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-t
 - `AGY_TOKENS_PRICING` — Override local API pricing cache & overrides JSON path (default: `pricing.json` alongside `usage.db`, moving with `AGY_TOKENS_DB` when overridden). User-defined entries under the `"overrides"` object in that file always take precedence over bundled and fetched rates and are preserved across `agy-tokens pricing update`.
 - `AGY_TOKENS_SYNC_CONFIG` — Override `sync.json` path (default: `sync.json` alongside `usage.db`).
 - `AGY_TOKENS_SYNC_TARGET` — Override sync target (`s3://<bucket>[/<prefix>]` or local directory path).
+- `AGY_TOKENS_SYNC_MODE` — Override sync direction (`bidirectional`, `export-only`, or `import-only`; default: `bidirectional`). Useful as a one-off override when `sync.json` locks a machine to a one-way mode.
 - `AGY_TOKENS_DEVICE_ID` — Override device identifier used for snapshot filenames (default: slugified hostname).
 - `AGY_TOKENS_S3_ENDPOINT` / `AGY_TOKENS_S3_REGION` / `AGY_TOKENS_S3_ACCESS_KEY_ID` / `AGY_TOKENS_S3_SECRET_ACCESS_KEY` / `AGY_TOKENS_S3_SESSION_TOKEN` — Override S3/R2 settings from `sync.json` (`region` defaults to `auto`).
 - `AGY_TOKENS_SYNC_KEY` / `AGY_TOKENS_SYNC_KEY_FILE` — Override snapshot encryption key (`base64:<32-bytes>` or passphrase) or path to key file.

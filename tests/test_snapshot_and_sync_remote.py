@@ -11,7 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from agy_tokens.cli import app
-from agy_tokens.config import S3Config, load_config, load_sync_config, sanitize_device_id
+from agy_tokens.config import S3Config, SyncMode, load_config, load_sync_config, sanitize_device_id
 from agy_tokens.db import (
     ConversationUpsert,
     QuotaBucketSample,
@@ -181,6 +181,7 @@ def test_sync_config_precedence_and_relative_key_file(tmp_path: Path, monkeypatc
     loaded = load_sync_config(cfg)
     assert loaded.config_exists is True
     assert loaded.target == "s3://bucket-from-file/snaps"
+    assert loaded.mode is SyncMode.BIDIRECTIONAL
     assert loaded.s3.endpoint == "https://acct.r2.cloudflarestorage.com"
     assert loaded.s3.region == "auto"
     assert loaded.s3.access_key_id == "file-ak"
@@ -968,3 +969,237 @@ def test_snapshot_roundtrip_preserves_timings_and_accepts_legacy_v1(tmp_path: Pa
         )
     finally:
         conn_dst.close()
+
+
+def test_sync_mode_config_parsing_precedence_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "data" / "usage.db"
+    cfg = load_config(db_override=db_path)
+    sync_file = db_path.parent / "sync.json"
+    sync_file.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("AGY_TOKENS_SYNC_MODE", raising=False)
+
+    # Default when sync.json is missing
+    assert load_sync_config(cfg).mode is SyncMode.BIDIRECTIONAL
+
+    # Case-insensitive and whitespace-trimmed parsing from sync.json
+    sync_file.write_text(json.dumps({"mode": " Export-Only "}), encoding="utf-8")
+    loaded = load_sync_config(cfg)
+    assert loaded.mode is SyncMode.EXPORT_ONLY
+    assert loaded.mode.allows_export is True
+    assert loaded.mode.allows_import is False
+
+    # Env var overrides sync.json (e.g. intentional one-off override)
+    monkeypatch.setenv("AGY_TOKENS_SYNC_MODE", "import-only")
+    overridden = load_sync_config(cfg)
+    assert overridden.mode is SyncMode.IMPORT_ONLY
+    assert overridden.mode.allows_export is False
+    assert overridden.mode.allows_import is True
+
+    # Invalid env var fails fast
+    monkeypatch.setenv("AGY_TOKENS_SYNC_MODE", "push-only")
+    with pytest.raises(ValidationError, match="AGY_TOKENS_SYNC_MODE"):
+        load_sync_config(cfg)
+    monkeypatch.delenv("AGY_TOKENS_SYNC_MODE", raising=False)
+
+    # Invalid mode string and non-string mode in sync.json fail fast
+    sync_file.write_text(json.dumps({"mode": "bogus"}), encoding="utf-8")
+    with pytest.raises(ValidationError, match="Invalid sync mode"):
+        load_sync_config(cfg)
+
+    sync_file.write_text(json.dumps({"mode": True}), encoding="utf-8")
+    with pytest.raises(ValidationError, match="expected a string"):
+        load_sync_config(cfg)
+
+
+def _write_minimal_transcript(brain_dir: Path, conv_id: str) -> None:
+    tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    tpath.write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-21T09:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 200,
+                "cache_read_tokens": 600,
+                "output_tokens": 50,
+            },
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_export_only_mode_blocks_all_merges_and_skips_merge_in_sync_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_dir = tmp_path / "remote-dir"
+    db_hub = tmp_path / "hub" / "usage.db"
+    db_ext = tmp_path / "ext" / "usage.db"
+    brain_ext = tmp_path / "ext" / "brain"
+    proj_ext = tmp_path / "ext" / "projects"
+    proj_ext.mkdir(parents=True)
+    monkeypatch.delenv("AGY_TOKENS_SYNC_MODE", raising=False)
+
+    _seed_device_db(
+        db_hub,
+        conv_id="conv-hub",
+        title="Hub private work",
+        project_id="proj-hub",
+        project_name="HubProj",
+        workspace_path="/Users/hub/proj",
+        transcript_path="/Users/hub/t.jsonl",
+        created_at="2026-12-21T08:00:00Z",
+        tokens=(500, 1500, 100),
+        quota_sampled_at="2026-12-21T08:05:00Z",
+        quota_remaining=0.8,
+        quota_reset="2026-12-28T00:00:00Z",
+    )
+    cfg_hub = load_config(db_override=db_hub)
+    sync_hub = load_sync_config(cfg_hub, target_override=str(shared_dir), device_override="hub")
+    export_snapshot(cfg_hub, sync_hub)
+    local_file = tmp_path / "hub-local.agy-snapshot.json.gz"
+    export_snapshot(cfg_hub, sync_hub, output_path=local_file)
+
+    _write_minimal_transcript(brain_ext, "conv-ext")
+    ext_sync_json = db_ext.parent / "sync.json"
+    ext_sync_json.parent.mkdir(parents=True, exist_ok=True)
+    ext_sync_json.write_text(
+        json.dumps({"target": str(shared_dir), "device_id": "external-box", "mode": "export-only"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_ext))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_ext))
+
+    # `sync --remote` skips merge and exports only the external machine's data
+    res_sync = runner.invoke(
+        app,
+        ["sync", "--no-api", "--no-quota", "--remote", "--db", str(db_ext), "--format", "json"],
+    )
+    assert res_sync.exit_code == 0, res_sync.output
+    out = json.loads(res_sync.stdout)
+    assert (out["remote_mode"], out["remote_merge"], out["remote_export"]["device_id"]) == (
+        "export-only",
+        None,
+        "external-box",
+    )
+    assert (shared_dir / "external-box.agy-snapshot.json.gz").is_file()
+
+    res_sync_txt = runner.invoke(app, ["sync", "--no-api", "--no-quota", "--remote", "--db", str(db_ext)])
+    assert res_sync_txt.exit_code == 0, res_sync_txt.output
+    assert "Skipped remote merge (sync mode: export-only)" in res_sync_txt.output
+
+    # External DB must NOT contain hub's conversation
+    conn = open_db(db_ext, readonly=True)
+    try:
+        assert [r["conversation_id"] for r in conn.execute("SELECT conversation_id FROM conversations")] == ["conv-ext"]
+    finally:
+        conn.close()
+
+    # `snapshot merge` is blocked for remote target, explicit local file, and --dry-run
+    for args in (
+        ["snapshot", "merge", "--db", str(db_ext)],
+        ["snapshot", "merge", str(local_file), "--db", str(db_ext)],
+        ["snapshot", "merge", "--dry-run", "--db", str(db_ext)],
+        ["snapshot", "merge", str(local_file), "--dry-run", "--db", str(db_ext)],
+    ):
+        res_blocked = runner.invoke(app, args)
+        assert res_blocked.exit_code == 1
+        assert "export-only" in res_blocked.output
+        assert "AGY_TOKENS_SYNC_MODE=bidirectional" in res_blocked.output
+
+    # `info` surfaces `export-only` in both JSON and table output
+    res_info_json = runner.invoke(app, ["info", "--db", str(db_ext), "--format", "json"])
+    assert res_info_json.exit_code == 0
+    sync_info = json.loads(res_info_json.stdout)["sync"]
+    assert (sync_info["mode"], sync_info["last_import_at"]) == ("export-only", None)
+    assert sync_info["last_export_at"] is not None
+
+    res_info_tbl = runner.invoke(app, ["info", "--db", str(db_ext)])
+    assert res_info_tbl.exit_code == 0
+    assert "export-only" in res_info_tbl.stdout
+
+    # Intentional one-off override via AGY_TOKENS_SYNC_MODE=bidirectional unlocks merge
+    monkeypatch.setenv("AGY_TOKENS_SYNC_MODE", "bidirectional")
+    res_override = runner.invoke(app, ["snapshot", "merge", "--db", str(db_ext), "--format", "json"])
+    assert res_override.exit_code == 0, res_override.output
+    assert json.loads(res_override.stdout)["totals"]["invocations_inserted"] == 1
+
+
+def test_import_only_mode_blocks_all_exports_and_skips_export_in_sync_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_dir = tmp_path / "remote-dir"
+    db_src = tmp_path / "src" / "usage.db"
+    db_viewer = tmp_path / "viewer" / "usage.db"
+    brain_viewer = tmp_path / "viewer" / "brain"
+    proj_viewer = tmp_path / "viewer" / "projects"
+    proj_viewer.mkdir(parents=True)
+    monkeypatch.delenv("AGY_TOKENS_SYNC_MODE", raising=False)
+
+    # Seed source machine and export to shared dir
+    _seed_device_db(
+        db_src,
+        conv_id="conv-src",
+        title="Source machine work",
+        project_id="proj-src",
+        project_name="SrcProj",
+        workspace_path="/Users/src/proj",
+        transcript_path="/Users/src/t.jsonl",
+        created_at="2026-12-21T10:00:00Z",
+        tokens=(300, 900, 75),
+        quota_sampled_at="2026-12-21T10:05:00Z",
+        quota_remaining=0.7,
+        quota_reset="2026-12-28T00:00:00Z",
+    )
+    cfg_src = load_config(db_override=db_src)
+    export_snapshot(cfg_src, load_sync_config(cfg_src, target_override=str(shared_dir), device_override="src-box"))
+
+    # Viewer machine configured as import-only
+    viewer_sync_json = db_viewer.parent / "sync.json"
+    viewer_sync_json.parent.mkdir(parents=True, exist_ok=True)
+    viewer_sync_json.write_text(
+        json.dumps({"target": str(shared_dir), "device_id": "viewer-box", "mode": "import-only"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGY_BRAIN_DIRS", str(brain_viewer))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_viewer))
+
+    # `sync --remote` merges source snapshot and skips uploading viewer snapshot
+    res_sync = runner.invoke(
+        app,
+        ["sync", "--no-api", "--no-quota", "--remote", "--db", str(db_viewer), "--format", "json"],
+    )
+    assert res_sync.exit_code == 0, res_sync.output
+    out = json.loads(res_sync.stdout)
+    assert out["remote_mode"] == "import-only"
+    assert out["remote_merge"]["totals"]["invocations_inserted"] == 1
+    assert out["remote_export"] is None
+    assert [p.name for p in shared_dir.iterdir()] == ["src-box.agy-snapshot.json.gz"]
+
+    # Text mode reports that export was skipped
+    res_sync_txt = runner.invoke(app, ["sync", "--no-api", "--no-quota", "--remote", "--db", str(db_viewer)])
+    assert res_sync_txt.exit_code == 0, res_sync_txt.output
+    assert "Skipped remote export (sync mode: import-only)" in res_sync_txt.output
+
+    # `snapshot export` is blocked for both remote target and explicit `-o` local file
+    local_out = tmp_path / "should-not-exist.agy-snapshot.json.gz"
+    for args in (
+        ["snapshot", "export", "--db", str(db_viewer)],
+        ["snapshot", "export", "-o", str(local_out), "--db", str(db_viewer)],
+    ):
+        res_blocked = runner.invoke(app, args)
+        assert res_blocked.exit_code == 1
+        assert "import-only" in res_blocked.output
+        assert "AGY_TOKENS_SYNC_MODE=bidirectional" in res_blocked.output
+    assert not local_out.exists()
+
+    # `info` surfaces `import-only` even when target is omitted in a separate config
+    no_target_cfg = tmp_path / "no-target-sync.json"
+    no_target_cfg.write_text(json.dumps({"mode": "import-only"}), encoding="utf-8")
+    res_info_nt = runner.invoke(app, ["info", "--db", str(db_viewer), "--sync-config", str(no_target_cfg)])
+    assert res_info_nt.exit_code == 0
+    assert "import-only" in res_info_nt.stdout

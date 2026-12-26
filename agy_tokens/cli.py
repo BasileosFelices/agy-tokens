@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from agy_tokens import __version__
-from agy_tokens.config import AppConfig, load_config, load_sync_config, resolve_pricing_path
+from agy_tokens.config import AppConfig, SyncConfig, load_config, load_sync_config, resolve_pricing_path
 from agy_tokens.db import open_db
 from agy_tokens.exceptions import DomainError, ValidationError
 from agy_tokens.plugin import install_plugin, uninstall_plugin
@@ -62,7 +62,7 @@ from agy_tokens.render import (
     write_json,
 )
 from agy_tokens.snapshot import ExportReport, MergeReport, export_snapshot, merge_snapshots
-from agy_tokens.storage import is_s3_target, open_snapshot_store
+from agy_tokens.storage import SnapshotStore, is_s3_target, open_snapshot_store
 from agy_tokens.sync import sync_all
 from agy_tokens.time_utils import local_today, parse_date_arg, resolve_timezone
 
@@ -1175,6 +1175,31 @@ def snapshot_merge(
     _run_guarded(_exec)
 
 
+def _run_remote_sync(
+    cfg: AppConfig,
+    sync_cfg: SyncConfig,
+    remote_store: SnapshotStore,
+    *,
+    encrypt: bool | None,
+    emit_text: bool,
+) -> tuple[MergeReport | None, ExportReport | None]:
+    merge_rep: MergeReport | None = None
+    export_rep: ExportReport | None = None
+    if sync_cfg.mode.allows_import:
+        merge_rep = merge_snapshots(cfg, sync_cfg, store=remote_store)
+        if emit_text:
+            _print_merge_summary(_stderr_console, merge_rep)
+    elif emit_text:
+        _stderr_console.print(f"[dim]Skipped remote merge (sync mode: {sync_cfg.mode.value}).[/dim]")
+    if sync_cfg.mode.allows_export:
+        export_rep = export_snapshot(cfg, sync_cfg, encrypt=encrypt, store=remote_store)
+        if emit_text:
+            _print_export_summary(_stderr_console, export_rep)
+    elif emit_text:
+        _stderr_console.print(f"[dim]Skipped remote export (sync mode: {sync_cfg.mode.value}).[/dim]")
+    return (merge_rep, export_rep)
+
+
 @app.command(rich_help_panel=_PANEL_SYNC)
 def sync(
     *,
@@ -1191,7 +1216,7 @@ def sync(
         bool,
         typer.Option(
             "--remote",
-            help="Opt-in: after local sync, merge remote snapshots and export this device's snapshot.",
+            help="Opt-in: after local sync, run remote snapshot merge/export according to sync mode.",
             rich_help_panel=_OPT_REMOTE,
         ),
     ] = False,
@@ -1282,12 +1307,13 @@ def sync(
         merge_rep: MergeReport | None = None
         export_rep: ExportReport | None = None
         if remote and sync_cfg is not None and remote_store is not None:
-            merge_rep = merge_snapshots(cfg, sync_cfg, store=remote_store)
-            if emit_text:
-                _print_merge_summary(_stderr_console, merge_rep)
-            export_rep = export_snapshot(cfg, sync_cfg, encrypt=encrypt, store=remote_store)
-            if emit_text:
-                _print_export_summary(_stderr_console, export_rep)
+            merge_rep, export_rep = _run_remote_sync(
+                cfg,
+                sync_cfg,
+                remote_store,
+                encrypt=encrypt,
+                emit_text=emit_text,
+            )
 
         if fmt == "json":
             write_json(
@@ -1303,6 +1329,7 @@ def sync(
                         "bad_lines": report.bad_lines,
                     },
                     "quota": _quota_refresh_to_dict(q_res) if q_res is not None else None,
+                    "remote_mode": sync_cfg.mode.value if sync_cfg is not None else None,
                     "remote_merge": merge_rep.to_dict() if merge_rep is not None else None,
                     "remote_export": export_rep.to_dict() if export_rep is not None else None,
                 },
@@ -1578,6 +1605,7 @@ def info(
                         "config_path": str(sync_cfg.config_path),
                         "config_exists": sync_cfg.config_exists,
                         "configured": bool(sync_cfg.target),
+                        "mode": sync_cfg.mode.value,
                         "device_id": sync_cfg.device_id,
                         "target": sync_cfg.target,
                         "encrypted": sync_cfg.has_encryption_key,

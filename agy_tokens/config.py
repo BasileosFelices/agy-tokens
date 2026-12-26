@@ -5,6 +5,7 @@ import os
 import re
 import socket
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 
 from platformdirs import user_data_path
@@ -115,6 +116,27 @@ class S3Config:
     session_token: str | None = None
 
 
+class SyncMode(StrEnum):
+    """Allowed snapshot sync direction for this machine."""
+
+    BIDIRECTIONAL = "bidirectional"
+    EXPORT_ONLY = "export-only"
+    IMPORT_ONLY = "import-only"
+
+    @property
+    def allows_export(self) -> bool:
+        """Return True when exporting snapshots is permitted."""
+        return self is not SyncMode.IMPORT_ONLY
+
+    @property
+    def allows_import(self) -> bool:
+        """Return True when importing/merging snapshots is permitted."""
+        return self is not SyncMode.EXPORT_ONLY
+
+
+_VALID_SYNC_MODES = ", ".join(m.value for m in SyncMode)
+
+
 @dataclass(frozen=True, slots=True)
 class SyncConfig:
     """Resolved remote/local snapshot sync configuration (`sync.json` + env + CLI overrides)."""
@@ -123,6 +145,7 @@ class SyncConfig:
     config_exists: bool
     device_id: str
     target: str | None = None
+    mode: SyncMode = SyncMode.BIDIRECTIONAL
     s3: S3Config = field(default_factory=S3Config)
     encryption_key: str | None = None
     encryption_key_file: Path | None = None
@@ -244,6 +267,24 @@ def _read_sync_config_file(path: Path, *, required: bool) -> tuple[bool, dict[st
     return (True, raw)
 
 
+def _parse_sync_mode(raw: str, *, source: str) -> SyncMode:
+    cleaned = raw.strip().lower()
+    try:
+        return SyncMode(cleaned)
+    except ValueError:
+        raise ValidationError(
+            f"Invalid sync mode {raw!r} in {source}: expected one of {_VALID_SYNC_MODES}.",
+        ) from None
+
+
+def _resolve_sync_mode(file_data: dict[str, object], *, source: Path) -> SyncMode:
+    file_mode_raw = _json_str(file_data, "mode", source=source)
+    file_mode = _parse_sync_mode(file_mode_raw, source=str(source)) if file_mode_raw is not None else None
+    env_mode_raw = _env_str("AGY_TOKENS_SYNC_MODE")
+    env_mode = _parse_sync_mode(env_mode_raw, source="AGY_TOKENS_SYNC_MODE") if env_mode_raw is not None else None
+    return env_mode if env_mode is not None else (file_mode if file_mode is not None else SyncMode.BIDIRECTIONAL)
+
+
 def _resolve_key_file(raw_path: str | None, *, base_dir: Path | None) -> Path | None:
     if raw_path is None:
         return None
@@ -284,6 +325,8 @@ def load_sync_config(
         if target_override is not None and target_override.strip()
         else (_env_str("AGY_TOKENS_SYNC_TARGET") or file_target)
     )
+
+    mode = _resolve_sync_mode(file_data, source=cfg_path)
 
     s3_endpoint = _env_str("AGY_TOKENS_S3_ENDPOINT") or _json_str(s3_data, "endpoint", source=cfg_path)
     s3_region = _env_str("AGY_TOKENS_S3_REGION") or _json_str(s3_data, "region", source=cfg_path) or DEFAULT_S3_REGION
@@ -331,6 +374,7 @@ def load_sync_config(
         config_exists=exists,
         device_id=device_id,
         target=target,
+        mode=mode,
         s3=S3Config(
             endpoint=s3_endpoint,
             region=s3_region,
