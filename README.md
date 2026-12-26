@@ -98,7 +98,7 @@ agy-tokens models -v speed          # compare models by p50/p90 s/call, verbosit
 agy-tokens models -v speed --speed-include all  # include heavy-media & short (<500 out) calls in Out/s
 agy-tokens projects
 agy-tokens conversations --limit 25
-agy-tokens conversations --project jpz --no-rollup
+agy-tokens conversations --project my-app --no-rollup
 
 # Single conversation detail (full UUID or prefix)
 agy-tokens show 04a6eb19
@@ -176,14 +176,48 @@ Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-t
 - `AGY_TOKENS_DISABLE_QUOTA_HOOK` — Set to `1` to disable automatic background quota polling from the `Stop` hook.
 - `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `SSL_CERT_DIR` — Optional custom CA bundle or directory for `agy-tokens pricing update`. When unset, `pricing update` uses the native OS certificate store via `truststore` (macOS Keychain, Windows Certificate Store, Linux OpenSSL store).
 
+Quota polling (both from the `Stop` hook and when opening the dashboard with empty or stale quota data) invokes zero-token `agy usage --json` only while active — there is no idle background polling. Set `AGY_TOKENS_DISABLE_QUOTA_HOOK=1` to disable automatic quota polling from the `Stop` hook.
+
+### Custom Pricing Overrides
+
+Add an `"overrides"` object to `pricing.json` (next to `usage.db`, or at `AGY_TOKENS_PRICING`). Rates are USD per 1M tokens, take precedence over bundled and fetched values, and are preserved by `agy-tokens pricing update`:
+
+```json
+{
+  "overrides": {
+    "gemini-2-5-pro": {
+      "input_per_1m": 1.25,
+      "cache_read_per_1m": 0.125,
+      "output_per_1m": 10.0
+    }
+  }
+}
+```
+
+## Uninstall & Reset Data
+
+```bash
+# Remove the installed plugin bundle (keeps usage.db and pricing.json)
+agy-tokens plugin uninstall
+
+# Or also delete usage.db (plus WAL sidecars) and pricing.json
+agy-tokens plugin uninstall --purge-data
+
+# Uninstall the CLI, hook, and MCP entrypoints
+uv tool uninstall agy-tokens
+```
+
+- If you registered the plugin directly from your git clone instead of `agy-tokens plugin install`, remove the `"agy-tokens"` entry from `~/.gemini/config/plugins.json`.
+- To reset or remove data manually (including optional `sync.json`), delete `usage.db` (plus `usage.db-wal` / `usage.db-shm`), `pricing.json`, and `sync.json` from your OS data directory (`~/Library/Application Support/agy-tokens/` on macOS, `$XDG_DATA_HOME/agy-tokens/` or `~/.local/share/agy-tokens/` on Linux, `%LOCALAPPDATA%\agy-tokens\` on Windows).
+
 ## Development
 
 ```bash
 # Python lint, formatting, type-check, and tests
 uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest
 
-# Rebuild single-file MCP App UI bundle (outputs agy_tokens/ui/dashboard.html)
-cd ui && npm install && npm run build
+# Type-check and rebuild single-file MCP App UI bundle (outputs agy_tokens/ui/dashboard.html)
+cd ui && npm install && npm run typecheck && npm run build
 
 # Validate the Antigravity plugin bundle
 agy plugin validate --strict .
