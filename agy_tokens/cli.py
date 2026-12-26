@@ -2,8 +2,9 @@
 
 import sqlite3
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
@@ -41,9 +42,12 @@ from agy_tokens.queries import (
     query_quota_overview,
     query_summary,
 )
-from agy_tokens.quota import refresh_quota
+from agy_tokens.quota import QuotaRefreshResult, refresh_quota
 from agy_tokens.render import (
-    OutputFormat,
+    ActionFormat,
+    ReportFormat,
+    ReportView,
+    TableJsonFormat,
     fmt_bytes,
     render_conversation_detail,
     render_conversations,
@@ -62,9 +66,33 @@ from agy_tokens.storage import is_s3_target, open_snapshot_store
 from agy_tokens.sync import sync_all
 from agy_tokens.time_utils import local_today, parse_date_arg, resolve_timezone
 
+
+class SpeedInclude(StrEnum):
+    """Call categories normally excluded from `Out/s` speed calculations."""
+
+    MEDIA = "media"
+    SHORT = "short"
+    ALL = "all"
+
+
+_PANEL_REPORTS = "Reports"
+_PANEL_SYNC = "Sync & Snapshots"
+_PANEL_CONFIG = "Configuration"
+
+_OPT_FILTERS = "Filters"
+_OPT_OUTPUT = "Output"
+_OPT_DATABASE = "Database"
+_OPT_REMOTE = "Remote Sync"
+
 app = typer.Typer(
     name="agy-tokens",
     help="Long-term SQLite token usage tracker and reporter for Google Antigravity.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+snapshot_app = typer.Typer(
+    name="snapshot",
+    help="Export and merge multi-device usage snapshots.",
     no_args_is_help=True,
     rich_markup_mode="rich",
 )
@@ -76,17 +104,121 @@ pricing_app = typer.Typer(
 plugin_app = typer.Typer(
     name="plugin",
     help="Install or uninstall the Antigravity plugin bundle.",
+    no_args_is_help=True,
     rich_markup_mode="rich",
 )
-app.add_typer(pricing_app, name="pricing")
-app.add_typer(plugin_app, name="plugin")
+app.add_typer(snapshot_app, name="snapshot", rich_help_panel=_PANEL_SYNC)
+app.add_typer(pricing_app, name="pricing", rich_help_panel=_PANEL_CONFIG)
+app.add_typer(plugin_app, name="plugin", rich_help_panel=_PANEL_CONFIG)
 
 _stdout_console = Console()
 _stderr_console = Console(stderr=True)
 
 
-def _csv_cost_headers(*, cost_detail: bool) -> list[str]:
-    if cost_detail:
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"agy-tokens {__version__}")
+        raise typer.Exit
+
+
+@app.callback()
+def root_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Long-term SQLite token usage tracker and reporter for Google Antigravity."""
+
+
+# Shared CLI option type aliases
+DaysOpt = Annotated[
+    int | None,
+    typer.Option("--days", "-d", help="Limit to the last N local calendar days.", rich_help_panel=_OPT_FILTERS),
+]
+SinceOpt = Annotated[
+    str | None,
+    typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).", rich_help_panel=_OPT_FILTERS),
+]
+UntilOpt = Annotated[
+    str | None,
+    typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).", rich_help_panel=_OPT_FILTERS),
+]
+ProjectOpt = Annotated[
+    str | None,
+    typer.Option("--project", "-p", help="Filter by project ID or name substring.", rich_help_panel=_OPT_FILTERS),
+]
+ModelOpt = Annotated[
+    str | None,
+    typer.Option("--model", "-m", help="Filter by model name substring.", rich_help_panel=_OPT_FILTERS),
+]
+TzOpt = Annotated[
+    str | None,
+    typer.Option("--tz", help="IANA timezone for calendar days and timestamps.", rich_help_panel=_OPT_DATABASE),
+]
+DbOpt = Annotated[
+    Path | None,
+    typer.Option("--db", help="Override SQLite database path.", rich_help_panel=_OPT_DATABASE),
+]
+SyncOpt = Annotated[
+    bool,
+    typer.Option("--sync", help="Run incremental transcript sync before querying.", rich_help_panel=_OPT_DATABASE),
+]
+ExactOpt = Annotated[
+    bool,
+    typer.Option(
+        "--exact",
+        "-e",
+        help="Show exact comma-separated integers instead of K/M/B.",
+        rich_help_panel=_OPT_OUTPUT,
+    ),
+]
+ViewOpt = Annotated[
+    ReportView,
+    typer.Option(
+        "--view",
+        "-v",
+        help="Table/CSV metric view: tokens, costs, timing, or speed.",
+        rich_help_panel=_OPT_OUTPUT,
+    ),
+]
+SpeedIncludeOpt = Annotated[
+    list[SpeedInclude] | None,
+    typer.Option(
+        "--speed-include",
+        help="Include calls normally excluded from Out/s (media, short, or all; repeatable).",
+        rich_help_panel=_OPT_OUTPUT,
+    ),
+]
+ReportFormatOpt = Annotated[
+    ReportFormat,
+    typer.Option("--format", "-f", help="Output format: table, json, or csv.", rich_help_panel=_OPT_OUTPUT),
+]
+TableJsonFormatOpt = Annotated[
+    TableJsonFormat,
+    typer.Option("--format", "-f", help="Output format: table or json.", rich_help_panel=_OPT_OUTPUT),
+]
+ActionFormatOpt = Annotated[
+    ActionFormat,
+    typer.Option("--format", "-f", help="Output format: text or json.", rich_help_panel=_OPT_OUTPUT),
+]
+
+
+def _parse_speed_include(items: Sequence[SpeedInclude] | None) -> tuple[bool, bool]:
+    chosen = set(items or ())
+    if SpeedInclude.ALL in chosen:
+        return True, True
+    return (SpeedInclude.MEDIA in chosen), (SpeedInclude.SHORT in chosen)
+
+
+def _csv_view_headers(view: ReportView) -> list[str]:
+    if view == "costs":
         return [
             "est_input_cost_usd",
             "est_cache_cost_usd",
@@ -95,26 +227,9 @@ def _csv_cost_headers(*, cost_detail: bool) -> list[str]:
             "unpriced_calls",
             "est_cost_per_call_usd",
         ]
-    return ["est_cost_usd"]
-
-
-def _csv_cost_cells(cost: CostBreakdown, *, cost_detail: bool) -> list[object]:
-    info = cost.to_dict()
-    if cost_detail:
+    if view == "timing":
         return [
-            info["est_input_cost_usd"] if info["est_input_cost_usd"] is not None else "",
-            info["est_cache_cost_usd"] if info["est_cache_cost_usd"] is not None else "",
-            info["est_output_cost_usd"] if info["est_output_cost_usd"] is not None else "",
-            info["est_cost_usd"] if info["est_cost_usd"] is not None else "",
-            cost.unpriced_calls,
-            info["est_cost_per_call_usd"] if info["est_cost_per_call_usd"] is not None else "",
-        ]
-    return [info["est_cost_usd"] if info["est_cost_usd"] is not None else ""]
-
-
-def _csv_timing_headers(*, timing_detail: bool) -> list[str]:
-    if timing_detail:
-        return [
+            "est_cost_usd",
             "model_seconds",
             "tool_seconds",
             "user_wait_seconds",
@@ -125,29 +240,9 @@ def _csv_timing_headers(*, timing_detail: bool) -> list[str]:
             "p50_model_seconds",
             "p90_model_seconds",
         ]
-    return []
-
-
-def _csv_timing_cells(timing: TimingTotals, *, timing_detail: bool) -> list[object]:
-    if not timing_detail:
-        return []
-    info = timing.to_dict()
-    return [
-        info["model_seconds"],
-        info["tool_seconds"],
-        info["user_wait_seconds"],
-        info["active_seconds"],
-        info["timed_calls"],
-        info["output_tokens_per_sec"] if info["output_tokens_per_sec"] is not None else "",
-        info["avg_model_seconds"] if info["avg_model_seconds"] is not None else "",
-        info["p50_model_seconds"] if info["p50_model_seconds"] is not None else "",
-        info["p90_model_seconds"] if info["p90_model_seconds"] is not None else "",
-    ]
-
-
-def _csv_speed_headers(*, speed_detail: bool) -> list[str]:
-    if speed_detail:
+    if view == "speed":
         return [
+            "est_cost_usd",
             "timed_calls",
             "avg_model_seconds",
             "p50_model_seconds",
@@ -156,35 +251,55 @@ def _csv_speed_headers(*, speed_detail: bool) -> list[str]:
             "est_cost_per_call_usd",
             "output_tokens_per_sec",
         ]
-    return []
+    return ["est_cost_usd"]
 
 
-def _csv_speed_cells(
+def _csv_view_cells(
     totals: TokenTotals,
     cost: CostBreakdown,
     timing: TimingTotals,
     *,
-    speed_detail: bool,
+    view: ReportView,
 ) -> list[object]:
-    if not speed_detail:
-        return []
-    t_info = timing.to_dict()
-    tok_info = totals.to_dict()
     c_info = cost.to_dict()
-    return [
-        t_info["timed_calls"],
-        t_info["avg_model_seconds"] if t_info["avg_model_seconds"] is not None else "",
-        t_info["p50_model_seconds"] if t_info["p50_model_seconds"] is not None else "",
-        t_info["p90_model_seconds"] if t_info["p90_model_seconds"] is not None else "",
-        tok_info["avg_output_per_call"] if tok_info["avg_output_per_call"] is not None else "",
-        c_info["est_cost_per_call_usd"] if c_info["est_cost_per_call_usd"] is not None else "",
-        t_info["output_tokens_per_sec"] if t_info["output_tokens_per_sec"] is not None else "",
-    ]
-
-
-def _validate_detail_flags(*, costs: bool, timing: bool, speed: bool = False) -> None:
-    if sum(bool(flag) for flag in (costs, timing, speed)) > 1:
-        raise ValidationError("Use at most one of --costs, --timing, or --speed.")
+    est_cost = c_info["est_cost_usd"] if c_info["est_cost_usd"] is not None else ""
+    if view == "costs":
+        return [
+            c_info["est_input_cost_usd"] if c_info["est_input_cost_usd"] is not None else "",
+            c_info["est_cache_cost_usd"] if c_info["est_cache_cost_usd"] is not None else "",
+            c_info["est_output_cost_usd"] if c_info["est_output_cost_usd"] is not None else "",
+            est_cost,
+            cost.unpriced_calls,
+            c_info["est_cost_per_call_usd"] if c_info["est_cost_per_call_usd"] is not None else "",
+        ]
+    if view == "timing":
+        t_info = timing.to_dict()
+        return [
+            est_cost,
+            t_info["model_seconds"],
+            t_info["tool_seconds"],
+            t_info["user_wait_seconds"],
+            t_info["active_seconds"],
+            t_info["timed_calls"],
+            t_info["output_tokens_per_sec"] if t_info["output_tokens_per_sec"] is not None else "",
+            t_info["avg_model_seconds"] if t_info["avg_model_seconds"] is not None else "",
+            t_info["p50_model_seconds"] if t_info["p50_model_seconds"] is not None else "",
+            t_info["p90_model_seconds"] if t_info["p90_model_seconds"] is not None else "",
+        ]
+    if view == "speed":
+        t_info = timing.to_dict()
+        tok_info = totals.to_dict()
+        return [
+            est_cost,
+            t_info["timed_calls"],
+            t_info["avg_model_seconds"] if t_info["avg_model_seconds"] is not None else "",
+            t_info["p50_model_seconds"] if t_info["p50_model_seconds"] is not None else "",
+            t_info["p90_model_seconds"] if t_info["p90_model_seconds"] is not None else "",
+            tok_info["avg_output_per_call"] if tok_info["avg_output_per_call"] is not None else "",
+            c_info["est_cost_per_call_usd"] if c_info["est_cost_per_call_usd"] is not None else "",
+            t_info["output_tokens_per_sec"] if t_info["output_tokens_per_sec"] is not None else "",
+        ]
+    return [est_cost]
 
 
 def _resolve_filter(
@@ -196,8 +311,7 @@ def _resolve_filter(
     project: str | None,
     model: str | None,
     tz_name: str | None,
-    include_heavy_media_speed: bool = False,
-    include_short_calls_speed: bool = False,
+    speed_include: Sequence[SpeedInclude] | None = None,
 ) -> QueryFilter:
     tz = resolve_timezone(tz_name or config.timezone_name)
     if days is not None and since is not None:
@@ -214,14 +328,15 @@ def _resolve_filter(
     else:
         since_date = None
 
+    inc_heavy, inc_short = _parse_speed_include(speed_include)
     return QueryFilter(
         tz=tz,
         since=since_date,
         until=until_date,
         project=project,
         model=model,
-        include_heavy_media_speed=include_heavy_media_speed,
-        include_short_calls_speed=include_short_calls_speed,
+        include_heavy_media_speed=inc_heavy,
+        include_short_calls_speed=inc_short,
     )
 
 
@@ -261,57 +376,25 @@ def _filter_subtitle(flt: QueryFilter) -> str:
     return f" ({', '.join(parts)})" if parts else ""
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def summary(
     *,
-    days: Annotated[int | None, typer.Option("--days", "-d", help="Limit to the last N local calendar days.")] = None,
-    since: Annotated[str | None, typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).")] = None,
-    until: Annotated[str | None, typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).")] = None,
-    project: Annotated[
-        str | None, typer.Option("--project", "-p", help="Filter by project ID or name substring.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Filter by model name substring.")] = None,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for calendar day filters.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
-        ),
-    ] = False,
-    include_short_calls_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
-    ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    days: DaysOpt = None,
+    since: SinceOpt = None,
+    until: UntilOpt = None,
+    project: ProjectOpt = None,
+    model: ModelOpt = None,
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: TableJsonFormatOpt = "table",
 ) -> None:
     """Show overall token usage totals with top models and projects."""
 
     def _exec() -> None:
-        if fmt == "csv":
-            raise ValidationError("`summary` supports `--format table` or `--format json`.")
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -322,8 +405,7 @@ def summary(
             project=project,
             model=model,
             tz_name=tz,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
+            speed_include=speed_include,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -367,68 +449,49 @@ def summary(
                 tz=flt.tz,
                 title=f"Antigravity Token Summary{_filter_subtitle(flt)}",
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def days(
     *,
     last_days: Annotated[
         int | None,
-        typer.Option("--days", "-d", help="Show the last N local calendar days (default: 14 unless --all/--since)."),
-    ] = None,
-    show_all: Annotated[bool, typer.Option("--all", "-a", help="Show all recorded days.")] = False,
-    since: Annotated[str | None, typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).")] = None,
-    until: Annotated[str | None, typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).")] = None,
-    project: Annotated[
-        str | None, typer.Option("--project", "-p", help="Filter by project ID or name substring.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Filter by model name substring.")] = None,
-    by_model: Annotated[bool, typer.Option("--by-model", help="Break down each day by model.")] = False,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for calendar day grouping.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
         typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
+            "--days",
+            "-d",
+            help="Show the last N local calendar days (default: 14 unless --all/--since).",
+            rich_help_panel=_OPT_FILTERS,
         ),
-    ] = False,
-    include_short_calls_speed: Annotated[
+    ] = None,
+    show_all: Annotated[
         bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
+        typer.Option("--all", "-a", help="Show all recorded days.", rich_help_panel=_OPT_FILTERS),
     ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+    since: SinceOpt = None,
+    until: UntilOpt = None,
+    project: ProjectOpt = None,
+    model: ModelOpt = None,
+    by_model: Annotated[
+        bool,
+        typer.Option("--by-model", help="Break down each day by model.", rich_help_panel=_OPT_FILTERS),
+    ] = False,
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: ReportFormatOpt = "table",
 ) -> None:
     """Show token usage grouped by local calendar day."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
+        if show_all and (last_days is not None or since is not None):
+            raise ValidationError("Use --all without --days or --since.")
         effective_days = last_days
         if not show_all and effective_days is None and since is None:
             effective_days = 14
@@ -442,13 +505,14 @@ def days(
             project=project,
             model=model,
             tz_name=tz,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
+            speed_include=speed_include,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_day(conn, flt, by_model=by_model, pricing=pricing)
-            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
+            pooled_pct = (
+                query_overall_timing_percentiles(conn, flt) if (fmt == "table" and view == "speed" and rows) else None
+            )
         finally:
             conn.close()
 
@@ -471,11 +535,17 @@ def days(
             if by_model:
                 headers.append("model")
             headers.extend(
-                ["calls", "uncached_input", "cache_read", "total_input", "cache_hit_pct", "output", "total_tokens"],
+                [
+                    "calls",
+                    "uncached_input",
+                    "cache_read",
+                    "total_input",
+                    "cache_hit_pct",
+                    "output",
+                    "total_tokens",
+                    *_csv_view_headers(view),
+                ],
             )
-            headers.extend(_csv_cost_headers(cost_detail=costs))
-            headers.extend(_csv_timing_headers(timing_detail=timing))
-            headers.extend(_csv_speed_headers(speed_detail=speed))
             csv_rows = [
                 [
                     r.day,
@@ -488,9 +558,7 @@ def days(
                     round(r.totals.cache_hit_pct, 2),
                     r.totals.output,
                     r.totals.total_tokens,
-                    *_csv_cost_cells(r.cost, cost_detail=costs),
-                    *_csv_timing_cells(r.timing, timing_detail=timing),
-                    *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
+                    *_csv_view_cells(r.totals, r.cost, r.timing, view=view),
                 ]
                 for r in rows
             ]
@@ -502,66 +570,32 @@ def days(
                 by_model=by_model,
                 title=f"Token Usage by Day{_filter_subtitle(flt)}",
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
                 pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def models(
     *,
-    last_days: Annotated[
-        int | None, typer.Option("--days", "-d", help="Limit to the last N local calendar days.")
-    ] = None,
-    since: Annotated[str | None, typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).")] = None,
-    until: Annotated[str | None, typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).")] = None,
-    project: Annotated[
-        str | None, typer.Option("--project", "-p", help="Filter by project ID or name substring.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Filter by model name substring.")] = None,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for calendar day filters.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
-        ),
-    ] = False,
-    include_short_calls_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
-    ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+    last_days: DaysOpt = None,
+    since: SinceOpt = None,
+    until: UntilOpt = None,
+    project: ProjectOpt = None,
+    model: ModelOpt = None,
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: ReportFormatOpt = "table",
 ) -> None:
     """Show token usage grouped by model."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -572,13 +606,14 @@ def models(
             project=project,
             model=model,
             tz_name=tz,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
+            speed_include=speed_include,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_model(conn, flt, pricing=pricing)
-            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
+            pooled_pct = (
+                query_overall_timing_percentiles(conn, flt) if (fmt == "table" and view == "speed" and rows) else None
+            )
         finally:
             conn.close()
 
@@ -606,9 +641,7 @@ def models(
                     "cache_hit_pct",
                     "output",
                     "total_tokens",
-                    *_csv_cost_headers(cost_detail=costs),
-                    *_csv_timing_headers(timing_detail=timing),
-                    *_csv_speed_headers(speed_detail=speed),
+                    *_csv_view_headers(view),
                 ],
                 [
                     [
@@ -620,9 +653,7 @@ def models(
                         round(r.totals.cache_hit_pct, 2),
                         r.totals.output,
                         r.totals.total_tokens,
-                        *_csv_cost_cells(r.cost, cost_detail=costs),
-                        *_csv_timing_cells(r.timing, timing_detail=timing),
-                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
+                        *_csv_view_cells(r.totals, r.cost, r.timing, view=view),
                     ]
                     for r in rows
                 ],
@@ -633,66 +664,32 @@ def models(
                 rows,
                 title=f"Token Usage by Model{_filter_subtitle(flt)}",
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
                 pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def projects(
     *,
-    last_days: Annotated[
-        int | None, typer.Option("--days", "-d", help="Limit to the last N local calendar days.")
-    ] = None,
-    since: Annotated[str | None, typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).")] = None,
-    until: Annotated[str | None, typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).")] = None,
-    project: Annotated[
-        str | None, typer.Option("--project", "-p", help="Filter by project ID or name substring.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Filter by model name substring.")] = None,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for calendar day filters.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
-        ),
-    ] = False,
-    include_short_calls_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
-    ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+    last_days: DaysOpt = None,
+    since: SinceOpt = None,
+    until: UntilOpt = None,
+    project: ProjectOpt = None,
+    model: ModelOpt = None,
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: ReportFormatOpt = "table",
 ) -> None:
     """Show token usage grouped by Antigravity project."""
 
     def _exec() -> None:
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -703,13 +700,14 @@ def projects(
             project=project,
             model=model,
             tz_name=tz,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
+            speed_include=speed_include,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             rows = query_by_project(conn, flt, pricing=pricing)
-            pooled_pct = query_overall_timing_percentiles(conn, flt) if (fmt == "table" and speed and rows) else None
+            pooled_pct = (
+                query_overall_timing_percentiles(conn, flt) if (fmt == "table" and view == "speed" and rows) else None
+            )
         finally:
             conn.close()
 
@@ -742,9 +740,7 @@ def projects(
                     "cache_hit_pct",
                     "output",
                     "total_tokens",
-                    *_csv_cost_headers(cost_detail=costs),
-                    *_csv_timing_headers(timing_detail=timing),
-                    *_csv_speed_headers(speed_detail=speed),
+                    *_csv_view_headers(view),
                 ],
                 [
                     [
@@ -759,9 +755,7 @@ def projects(
                         round(r.totals.cache_hit_pct, 2),
                         r.totals.output,
                         r.totals.total_tokens,
-                        *_csv_cost_cells(r.cost, cost_detail=costs),
-                        *_csv_timing_cells(r.timing, timing_detail=timing),
-                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
+                        *_csv_view_cells(r.totals, r.cost, r.timing, view=view),
                     ]
                     for r in rows
                 ],
@@ -772,77 +766,55 @@ def projects(
                 rows,
                 title=f"Token Usage by Project{_filter_subtitle(flt)}",
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
                 pooled_percentiles=pooled_pct,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def conversations(
     *,
-    last_days: Annotated[
-        int | None, typer.Option("--days", "-d", help="Limit to the last N local calendar days.")
-    ] = None,
-    since: Annotated[str | None, typer.Option("--since", help="Start local date (YYYY-MM-DD, inclusive).")] = None,
-    until: Annotated[str | None, typer.Option("--until", help="End local date (YYYY-MM-DD, inclusive).")] = None,
-    project: Annotated[
-        str | None, typer.Option("--project", "-p", help="Filter by project ID or name substring.")
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", "-m", help="Filter by model name substring.")] = None,
-    limit: Annotated[int, typer.Option("--limit", "-n", help="Max conversations to show (0 for all).")] = 25,
+    last_days: DaysOpt = None,
+    since: SinceOpt = None,
+    until: UntilOpt = None,
+    project: ProjectOpt = None,
+    model: ModelOpt = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Max conversations to show (0 for all).", rich_help_panel=_OPT_FILTERS),
+    ] = 25,
     sort_by: Annotated[
         SortOrder,
-        typer.Option("--sort", "-s", help="Sort order: total, recent, output, uncached, or time."),
+        typer.Option(
+            "--sort",
+            "-s",
+            help="Sort order: total, recent, output, uncached, or time.",
+            rich_help_panel=_OPT_FILTERS,
+        ),
     ] = "total",
     rollup: Annotated[
         bool,
-        typer.Option("--rollup/--no-rollup", help="Roll subagent tokens into their parent root conversation."),
+        typer.Option(
+            "--rollup/--no-rollup",
+            help="Roll subagent tokens into their parent root conversation.",
+            rich_help_panel=_OPT_FILTERS,
+        ),
     ] = True,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps and day filters.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
-        ),
-    ] = False,
-    include_short_calls_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
-    ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: ReportFormatOpt = "table",
 ) -> None:
     """Show token usage per conversation (with optional subagent roll-up)."""
 
     def _exec() -> None:
         if limit < 0:
             raise ValidationError("--limit must be 0 or a positive integer.")
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         flt = _resolve_filter(
@@ -853,8 +825,7 @@ def conversations(
             project=project,
             model=model,
             tz_name=tz,
-            include_heavy_media_speed=include_heavy_media_speed,
-            include_short_calls_speed=include_short_calls_speed,
+            speed_include=speed_include,
         )
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
@@ -904,9 +875,7 @@ def conversations(
                     "cache_hit_pct",
                     "output",
                     "total_tokens",
-                    *_csv_cost_headers(cost_detail=costs),
-                    *_csv_timing_headers(timing_detail=timing),
-                    *_csv_speed_headers(speed_detail=speed),
+                    *_csv_view_headers(view),
                 ],
                 [
                     [
@@ -924,9 +893,7 @@ def conversations(
                         round(r.totals.cache_hit_pct, 2),
                         r.totals.output,
                         r.totals.total_tokens,
-                        *_csv_cost_cells(r.cost, cost_detail=costs),
-                        *_csv_timing_cells(r.timing, timing_detail=timing),
-                        *_csv_speed_cells(r.totals, r.cost, r.timing, speed_detail=speed),
+                        *_csv_view_cells(r.totals, r.cost, r.timing, view=view),
                     ]
                     for r in rows
                 ],
@@ -939,66 +906,39 @@ def conversations(
                 tz=flt.tz,
                 title=f"Token Usage by Conversation{mode_label}{_filter_subtitle(flt)}",
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def show(
     conversation_id: Annotated[str, typer.Argument(help="Full conversation UUID or unambiguous prefix.")],
     *,
     rollup: Annotated[
         bool,
-        typer.Option("--rollup/--no-rollup", help="Include subagent tokens in the breakdown."),
+        typer.Option(
+            "--rollup/--no-rollup",
+            help="Include subagent tokens in the breakdown.",
+            rich_help_panel=_OPT_FILTERS,
+        ),
     ] = True,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps and daily activity.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    do_sync: Annotated[bool, typer.Option("--sync", help="Run incremental transcript sync before querying.")] = False,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show detailed input/cache/output API cost breakdown."),
-    ] = False,
-    timing: Annotated[
-        bool,
-        typer.Option("--timing", "-t", help="Show model/tool/user-wait timing and throughput breakdown."),
-    ] = False,
-    speed: Annotated[
-        bool,
-        typer.Option("--speed", help="Show per-call latency (p50/p90/avg), verbosity, $/call, and Out/s."),
-    ] = False,
-    include_heavy_media_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-heavy-media-speed",
-            help="Include video/audio heavy-media calls when computing Out/s speed.",
-        ),
-    ] = False,
-    include_short_calls_speed: Annotated[
-        bool,
-        typer.Option(
-            "--include-short-calls-speed",
-            help="Include short (<500 output token) calls when computing Out/s speed.",
-        ),
-    ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    do_sync: SyncOpt = False,
+    exact: ExactOpt = False,
+    view: ViewOpt = "tokens",
+    speed_include: SpeedIncludeOpt = None,
+    fmt: TableJsonFormatOpt = "table",
 ) -> None:
     """Inspect model, daily, and subagent token breakdown for one conversation."""
 
     def _exec() -> None:
-        if fmt == "csv":
-            raise ValidationError("`show` supports `--format table` or `--format json`.")
-        _validate_detail_flags(costs=costs, timing=timing, speed=speed)
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         tz_info = resolve_timezone(tz or cfg.timezone_name)
+        inc_heavy, inc_short = _parse_speed_include(speed_include)
         conn = _open_for_query(cfg, do_sync=do_sync)
         try:
             detail = query_conversation_detail(
@@ -1007,8 +947,8 @@ def show(
                 tz=tz_info,
                 rollup_subagents=rollup,
                 pricing=pricing,
-                include_heavy_media_speed=include_heavy_media_speed,
-                include_short_calls_speed=include_short_calls_speed,
+                include_heavy_media_speed=inc_heavy,
+                include_short_calls_speed=inc_short,
             )
         finally:
             conn.close()
@@ -1066,9 +1006,7 @@ def show(
                 detail,
                 tz=tz_info,
                 exact=exact,
-                cost_detail=costs,
-                timing_detail=timing,
-                speed_detail=speed,
+                view=view,
             )
 
     _run_guarded(_exec)
@@ -1117,8 +1055,19 @@ def _print_merge_summary(console: Console, report: MergeReport) -> None:
         )
 
 
-@app.command("export")
-def export_cmd(
+def _quota_refresh_to_dict(q_res: QuotaRefreshResult) -> dict[str, object]:
+    return {
+        "ok": q_res.ok,
+        "sampled_at": q_res.sampled_at,
+        "buckets_seen": q_res.buckets_seen,
+        "cycles_touched": q_res.cycles_touched,
+        "snapshots_inserted": q_res.snapshots_inserted,
+        "warning": q_res.warning,
+    }
+
+
+@snapshot_app.command("export")
+def snapshot_export(
     *,
     output: Annotated[
         Path | None,
@@ -1126,7 +1075,7 @@ def export_cmd(
     ] = None,
     target: Annotated[
         str | None,
-        typer.Option("--target", "-t", help="Override sync target (local directory or s3://bucket/prefix)."),
+        typer.Option("--target", help="Override sync target (local directory or s3://bucket/prefix)."),
     ] = None,
     device: Annotated[
         str | None,
@@ -1144,14 +1093,12 @@ def export_cmd(
         ),
     ] = None,
     sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    db: DbOpt = None,
+    fmt: ActionFormatOpt = "text",
 ) -> None:
     """Export local token & quota history to a `.json.gz` (or encrypted `.enc`) snapshot."""
 
     def _exec() -> None:
-        if fmt == "csv":
-            raise ValidationError("`export` supports `--format table` or `--format json`.")
         cfg = load_config(db_override=db)
         sync_cfg = load_sync_config(
             cfg,
@@ -1175,8 +1122,8 @@ def export_cmd(
     _run_guarded(_exec)
 
 
-@app.command("merge")
-def merge_cmd(
+@snapshot_app.command("merge")
+def snapshot_merge(
     sources: Annotated[
         list[Path] | None,
         typer.Argument(help="Local snapshot file(s) or directory(s) to merge (omit to pull from sync target)."),
@@ -1184,7 +1131,7 @@ def merge_cmd(
     *,
     target: Annotated[
         str | None,
-        typer.Option("--target", "-t", help="Override sync target (local directory or s3://bucket/prefix)."),
+        typer.Option("--target", help="Override sync target (local directory or s3://bucket/prefix)."),
     ] = None,
     device: Annotated[
         str | None,
@@ -1199,14 +1146,12 @@ def merge_cmd(
         typer.Option("--dry-run", help="Preview rows that would be inserted/updated without modifying usage.db."),
     ] = False,
     sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    db: DbOpt = None,
+    fmt: ActionFormatOpt = "text",
 ) -> None:
     """Idempotently merge one or more device snapshots into local SQLite storage."""
 
     def _exec() -> None:
-        if fmt == "csv":
-            raise ValidationError("`merge` supports `--format table` or `--format json`.")
         cfg = load_config(db_override=db)
         sync_cfg = load_sync_config(
             cfg,
@@ -1230,43 +1175,62 @@ def merge_cmd(
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_SYNC)
 def sync(
     *,
     force: Annotated[bool, typer.Option("--force", help="Re-parse all transcripts even if unchanged.")] = False,
-    no_api: Annotated[bool, typer.Option("--no-api", help="Skip ConversationService metadata lookup.")] = False,
-    no_quota: Annotated[bool, typer.Option("--no-quota", help="Skip live quota refresh.")] = False,
+    use_api: Annotated[
+        bool,
+        typer.Option("--api/--no-api", help="Enrich conversations via ConversationService metadata lookup."),
+    ] = True,
+    with_quota: Annotated[
+        bool,
+        typer.Option("--quota/--no-quota", help="Refresh live quota buckets after local transcript sync."),
+    ] = True,
     remote: Annotated[
         bool,
         typer.Option(
             "--remote",
             help="Opt-in: after local sync, merge remote snapshots and export this device's snapshot.",
+            rich_help_panel=_OPT_REMOTE,
         ),
     ] = False,
     target: Annotated[
         str | None,
-        typer.Option("--target", "-t", help="Override remote sync target (requires --remote)."),
+        typer.Option("--target", help="Override remote sync target (requires --remote).", rich_help_panel=_OPT_REMOTE),
     ] = None,
     device: Annotated[
         str | None,
-        typer.Option("--device", help="Override device ID for remote sync (requires --remote)."),
+        typer.Option(
+            "--device", help="Override device ID for remote sync (requires --remote).", rich_help_panel=_OPT_REMOTE
+        ),
     ] = None,
     redact_titles: Annotated[
         bool | None,
         typer.Option(
-            "--redact-titles/--no-redact-titles", help="Strip conversation titles on export (requires --remote)."
+            "--redact-titles/--no-redact-titles",
+            help="Strip conversation titles on export (requires --remote).",
+            rich_help_panel=_OPT_REMOTE,
         ),
     ] = None,
     encrypt: Annotated[
         bool | None,
-        typer.Option("--encrypt/--no-encrypt", help="Control remote snapshot encryption (requires --remote)."),
+        typer.Option(
+            "--encrypt/--no-encrypt",
+            help="Control remote snapshot encryption (requires --remote).",
+            rich_help_panel=_OPT_REMOTE,
+        ),
     ] = None,
     sync_config: Annotated[
         Path | None,
-        typer.Option("--sync-config", help="Override sync.json path (requires --remote)."),
+        typer.Option("--sync-config", help="Override sync.json path (requires --remote).", rich_help_panel=_OPT_REMOTE),
     ] = None,
-    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress human-readable sync summary.")] = False,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress human-readable sync summary.", rich_help_panel=_OPT_OUTPUT),
+    ] = False,
+    fmt: ActionFormatOpt = "text",
+    db: DbOpt = None,
 ) -> None:
     """Scan local Antigravity transcript logs and upsert token usage into SQLite."""
 
@@ -1289,8 +1253,9 @@ def sync(
             )
             remote_store = open_snapshot_store(sync_cfg, target_override=target)
 
-        report = sync_all(cfg, force=force, use_api=not no_api)
-        if not quiet:
+        emit_text = fmt == "text" and not quiet
+        report = sync_all(cfg, force=force, use_api=use_api)
+        if emit_text:
             _stderr_console.print(
                 f"[green]Synced[/green] {report.transcripts_parsed}/{report.transcripts_found} transcripts "
                 f"({report.transcripts_skipped} unchanged) → "
@@ -1299,23 +1264,49 @@ def sync(
                 f"(API metadata: {report.api_enriched}, bad lines: {report.bad_lines}) "
                 f"in [dim]{escape(str(cfg.db_path))}[/dim]",
             )
-        if not no_quota:
-            q_res = refresh_quota(cfg)
-            if q_res.ok and not quiet:
-                _stderr_console.print(
-                    f"[green]Quota updated[/green]: {q_res.buckets_seen} buckets "
-                    f"({q_res.snapshots_inserted} new snapshot(s))",
-                )
-            elif not q_res.ok and not quiet:
-                _stderr_console.print(f"[yellow]Warning:[/yellow] Quota refresh skipped: {escape(q_res.warning or '')}")
 
+        q_res: QuotaRefreshResult | None = None
+        if with_quota:
+            q_res = refresh_quota(cfg)
+            if emit_text:
+                if q_res.ok:
+                    _stderr_console.print(
+                        f"[green]Quota updated[/green]: {q_res.buckets_seen} buckets "
+                        f"({q_res.snapshots_inserted} new snapshot(s))",
+                    )
+                else:
+                    _stderr_console.print(
+                        f"[yellow]Warning:[/yellow] Quota refresh skipped: {escape(q_res.warning or '')}",
+                    )
+
+        merge_rep: MergeReport | None = None
+        export_rep: ExportReport | None = None
         if remote and sync_cfg is not None and remote_store is not None:
             merge_rep = merge_snapshots(cfg, sync_cfg, store=remote_store)
-            if not quiet:
+            if emit_text:
                 _print_merge_summary(_stderr_console, merge_rep)
             export_rep = export_snapshot(cfg, sync_cfg, encrypt=encrypt, store=remote_store)
-            if not quiet:
+            if emit_text:
                 _print_export_summary(_stderr_console, export_rep)
+
+        if fmt == "json":
+            write_json(
+                {
+                    "db_path": str(cfg.db_path),
+                    "sync": {
+                        "transcripts_found": report.transcripts_found,
+                        "transcripts_parsed": report.transcripts_parsed,
+                        "transcripts_skipped": report.transcripts_skipped,
+                        "invocations_inserted": report.invocations_inserted,
+                        "invocations_updated": report.invocations_updated,
+                        "api_enriched": report.api_enriched,
+                        "bad_lines": report.bad_lines,
+                    },
+                    "quota": _quota_refresh_to_dict(q_res) if q_res is not None else None,
+                    "remote_merge": merge_rep.to_dict() if merge_rep is not None else None,
+                    "remote_export": export_rep.to_dict() if export_rep is not None else None,
+                },
+            )
 
     _run_guarded(_exec)
 
@@ -1335,7 +1326,7 @@ def _has_cached_quota(db_path: Path) -> bool:
         conn.close()
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_REPORTS)
 def quota(
     *,
     refresh: Annotated[
@@ -1344,36 +1335,35 @@ def quota(
             "--refresh/--no-refresh",
             "-r",
             help="Poll `agy usage --json` first (default: auto-refresh only when no quota data is cached).",
+            rich_help_panel=_OPT_DATABASE,
         ),
     ] = None,
     group: Annotated[
         QuotaGroupFilter,
-        typer.Option("--group", "-g", help="Filter cycles by model group: all, gemini, or 3p."),
+        typer.Option(
+            "--group", "-g", help="Filter cycles by model group: all, gemini, or 3p.", rich_help_panel=_OPT_FILTERS
+        ),
     ] = "all",
     window: Annotated[
         QuotaWindowFilter,
-        typer.Option("--window", "-w", help="Cycle window type: weekly, 5h, or all."),
+        typer.Option("--window", "-w", help="Cycle window type: weekly, 5h, or all.", rich_help_panel=_OPT_FILTERS),
     ] = "weekly",
-    limit: Annotated[int, typer.Option("--limit", "-n", help="Max cycles to show (0 for all).")] = 20,
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    exact: Annotated[
-        bool,
-        typer.Option("--exact", "-e", help="Show exact comma-separated integers instead of K/M/B."),
-    ] = False,
-    costs: Annotated[
-        bool,
-        typer.Option("--costs", "-c", help="Show implied 100% weekly capacity estimate."),
-    ] = False,
-    tokens: Annotated[
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Max cycles to show (0 for all).", rich_help_panel=_OPT_FILTERS),
+    ] = 20,
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    exact: ExactOpt = False,
+    detail: Annotated[
         bool,
         typer.Option(
-            "--tokens",
-            "-t",
-            help="Show token usage split into uncached input, cached, output, and total.",
+            "--detail",
+            help="Expand tokens into uncached/cached/output/total and show implied 100% capacity.",
+            rich_help_panel=_OPT_OUTPUT,
         ),
     ] = False,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table, json, or csv.")] = "table",
+    fmt: ReportFormatOpt = "table",
 ) -> None:
     """Show live quota limits and recorded weekly/5h cycle history with unused-quota estimates."""
 
@@ -1483,10 +1473,11 @@ def quota(
                     "window_start",
                     "reset_time",
                     "status",
+                    "reset_early",
                     "time_left_seconds",
                     "remaining_pct",
                     "calls",
-                    *(["uncached_input", "cache_read", "output"] if tokens else []),
+                    *(["uncached_input", "cache_read", "output"] if detail else []),
                     "total_tokens",
                     "est_cost_usd",
                     "est_unused_usd",
@@ -1502,10 +1493,11 @@ def quota(
                         c.window_start,
                         c.reset_time,
                         c.status,
+                        int(c.reset_early),
                         c.time_left_seconds if c.time_left_seconds is not None else "",
                         round(c.last_remaining_fraction * 100.0, 2),
                         c.totals.calls,
-                        *([c.totals.uncached_input, c.totals.cache_read, c.totals.output] if tokens else []),
+                        *([c.totals.uncached_input, c.totals.cache_read, c.totals.output] if detail else []),
                         c.totals.total_tokens,
                         round(c.cost.total_usd, 6) if c.cost.has_priced else "",
                         round(c.est_unused_usd, 6) if c.est_unused_usd is not None else "",
@@ -1523,26 +1515,26 @@ def quota(
                 overview,
                 tz=tz_info,
                 exact=exact,
-                cost_detail=costs,
-                token_detail=tokens,
+                detail=detail,
                 window_label=window_label,
             )
 
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(rich_help_panel=_PANEL_CONFIG)
 def info(
-    tz: Annotated[str | None, typer.Option("--tz", help="IANA timezone for timestamps.")] = None,
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
-    sync_config: Annotated[Path | None, typer.Option("--sync-config", help="Override sync.json path.")] = None,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    tz: TzOpt = None,
+    db: DbOpt = None,
+    sync_config: Annotated[
+        Path | None,
+        typer.Option("--sync-config", help="Override sync.json path.", rich_help_panel=_OPT_DATABASE),
+    ] = None,
+    fmt: TableJsonFormatOpt = "table",
 ) -> None:
     """Show database path, record counts, and Stop hook configuration status."""
 
     def _exec() -> None:
-        if fmt == "csv":
-            raise ValidationError("`info` supports `--format table` or `--format json`.")
         cfg = load_config(db_override=db, tz_override=tz)
         pricing = load_pricing_catalog(cfg.pricing_path)
         sync_cfg = load_sync_config(cfg, sync_config_override=sync_config)
@@ -1601,7 +1593,14 @@ def info(
                 },
             )
         else:
-            render_info(_stdout_console, db_info, tz=tz_info, pricing=pricing, sync_config=sync_cfg)
+            render_info(
+                _stdout_console,
+                db_info,
+                tz=tz_info,
+                version=__version__,
+                pricing=pricing,
+                sync_config=sync_cfg,
+            )
 
     _run_guarded(_exec)
 
@@ -1611,10 +1610,8 @@ def _run_pricing_show(
     show_all: bool,
     db: Path | None,
     pricing: Path | None = None,
-    fmt: OutputFormat,
+    fmt: TableJsonFormat,
 ) -> None:
-    if fmt == "csv":
-        raise ValidationError("`pricing show` supports `--format table` or `--format json`.")
     cfg = load_config(db_override=db, pricing_override=pricing)
     catalog = load_pricing_catalog(cfg.pricing_path)
 
@@ -1678,9 +1675,9 @@ def pricing_show(
     show_all: Annotated[bool, typer.Option("--all", "-a", help="Show all loaded rates including fetched models.")] = (
         False
     ),
-    db: Annotated[Path | None, typer.Option("--db", help="Override SQLite database path.")] = None,
+    db: DbOpt = None,
     pricing: Annotated[Path | None, typer.Option("--pricing", help="Override pricing.json path.")] = None,
-    fmt: Annotated[OutputFormat, typer.Option("--format", "-f", help="Output format: table or json.")] = "table",
+    fmt: TableJsonFormatOpt = "table",
 ) -> None:
     """Show active API pricing rates and local DB model mappings."""
     _run_guarded(lambda: _run_pricing_show(show_all=show_all, db=db, pricing=pricing, fmt=fmt))
@@ -1690,10 +1687,11 @@ def pricing_show(
 def pricing_update(
     source: Annotated[
         PricingSource,
-        typer.Option("--source", "-s", help="Pricing feed to fetch: openrouter or litellm."),
+        typer.Option("--source", help="Pricing feed to fetch: openrouter or litellm."),
     ] = "openrouter",
     pricing: Annotated[Path | None, typer.Option("--pricing", help="Override pricing.json path.")] = None,
     timeout: Annotated[float, typer.Option("--timeout", help="HTTP timeout in seconds.")] = 15.0,
+    fmt: ActionFormatOpt = "text",
 ) -> None:
     """Fetch current API pricing rates on demand and save them locally (preserving overrides)."""
 
@@ -1701,11 +1699,23 @@ def pricing_update(
         cfg = load_config(pricing_override=pricing)
         target = resolve_pricing_path(cfg)
         report = update_pricing_cache(target, source=source, timeout_seconds=timeout)
-        _stderr_console.print(
-            f"[green]Updated pricing[/green] from [bold]{report.source}[/bold]: "
-            f"{report.rates_fetched} rates ({report.rates_changed} changed, "
-            f"{report.overrides_preserved} override(s) preserved) → [dim]{escape(str(report.pricing_path))}[/dim]",
-        )
+        if fmt == "json":
+            write_json(
+                {
+                    "source": report.source,
+                    "pricing_path": str(report.pricing_path),
+                    "fetched_at": report.fetched_at,
+                    "rates_fetched": report.rates_fetched,
+                    "rates_changed": report.rates_changed,
+                    "overrides_preserved": report.overrides_preserved,
+                },
+            )
+        else:
+            _stderr_console.print(
+                f"[green]Updated pricing[/green] from [bold]{report.source}[/bold]: "
+                f"{report.rates_fetched} rates ({report.rates_changed} changed, "
+                f"{report.overrides_preserved} override(s) preserved) → [dim]{escape(str(report.pricing_path))}[/dim]",
+            )
 
     _run_guarded(_exec)
 
@@ -1714,13 +1724,11 @@ def pricing_update(
 def plugin_install(
     source: Annotated[
         Path | None,
-        typer.Option("--source", "-s", help="Path to the agy-tokens repo directory (defaults to editable checkout)."),
+        typer.Option("--source", help="Path to the agy-tokens repo directory (defaults to editable checkout)."),
     ] = None,
     target: Annotated[
         Path | None,
-        typer.Option(
-            "--target", "-t", help="Override install directory (default: ~/.gemini/config/plugins/agy-tokens)."
-        ),
+        typer.Option("--target", help="Override install directory (default: ~/.gemini/config/plugins/agy-tokens)."),
     ] = None,
 ) -> None:
     """Copy-install the Antigravity plugin bundle (auto-configuring .cmd launchers on Windows)."""
@@ -1743,7 +1751,7 @@ def plugin_install(
 def plugin_uninstall(
     target: Annotated[
         Path | None,
-        typer.Option("--target", "-t", help="Override installed plugin directory."),
+        typer.Option("--target", help="Override installed plugin directory."),
     ] = None,
     purge_data: Annotated[
         bool,
@@ -1769,7 +1777,7 @@ def plugin_uninstall(
     _run_guarded(_exec)
 
 
-@app.command()
+@app.command(hidden=True)
 def hook() -> None:
     """Process an Antigravity Stop hook JSON payload from stdin (fail-open)."""
     from agy_tokens.hook import main as hook_main  # noqa: PLC0415

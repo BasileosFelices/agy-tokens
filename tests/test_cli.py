@@ -85,12 +85,14 @@ def test_cli_sync_and_reports_respect_timezone(tmp_path: Path, monkeypatch: pyte
     assert res_csv.exit_code == 0
     assert "gemini-4-neon-xhigh,1,1500,8500,10000,85.0,400,10400,0.011775" in res_csv.stdout
 
-    res_csv_costs = runner.invoke(app, ["models", "--costs", "--format", "csv"])
+    res_csv_costs = runner.invoke(app, ["models", "--view", "costs", "--format", "csv"])
     assert res_csv_costs.exit_code == 0
-    expected_cost_hdr = "est_input_cost_usd,est_cache_cost_usd,est_output_cost_usd,est_cost_usd,unpriced_calls"
+    expected_cost_hdr = (
+        "est_input_cost_usd,est_cache_cost_usd,est_output_cost_usd,est_cost_usd,unpriced_calls,est_cost_per_call_usd"
+    )
     assert expected_cost_hdr in res_csv_costs.stdout
 
-    res_costs_tbl = runner.invoke(app, ["models", "--costs"], env={"COLUMNS": "120"})
+    res_costs_tbl = runner.invoke(app, ["models", "-v", "costs"], env={"COLUMNS": "120"})
     assert res_costs_tbl.exit_code == 0
     assert "In $" in res_costs_tbl.stdout
     assert "Est. $" in res_costs_tbl.stdout
@@ -108,6 +110,33 @@ def test_cli_sync_and_reports_respect_timezone(tmp_path: Path, monkeypatch: pyte
     assert info_data["invocations"] == 1
     assert info_data["hook_configured"] is False
     assert info_data["pricing"]["source"] == "bundled"
+
+    res_info_tbl = runner.invoke(app, ["info"])
+    assert res_info_tbl.exit_code == 0
+    assert "Version" in res_info_tbl.stdout
+    assert info_data["version"] in res_info_tbl.stdout
+
+
+def test_cli_version_help_and_days_conflict_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_tokens import __version__  # noqa: PLC0415
+
+    _seed_env(tmp_path, monkeypatch)
+    assert runner.invoke(app, ["sync", "--no-api", "--no-quota"]).exit_code == 0
+
+    # --days / --since conflict with --all
+    assert runner.invoke(app, ["days", "--all", "--days", "7"]).exit_code == 1
+    assert runner.invoke(app, ["days", "--all", "--since", "2026-12-01"]).exit_code == 1
+
+    # Root --version / -V works and `hook` is hidden from top-level --help
+    res_ver = runner.invoke(app, ["-V"])
+    assert res_ver.exit_code == 0
+    assert f"agy-tokens {__version__}" in res_ver.stdout
+
+    res_help = runner.invoke(app, ["--help"])
+    assert res_help.exit_code == 0
+    assert "snapshot" in res_help.stdout
+    assert "Reports" in res_help.stdout
+    assert "Process an Antigravity Stop hook" not in res_help.stdout
 
 
 def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -130,8 +159,11 @@ def test_cli_pricing_show_and_update(tmp_path: Path, monkeypatch: pytest.MonkeyP
             "gemini-4-neon": pricing_mod.ModelRate("gemini-4-neon", 3.0, 0.15, 15.0, origin="fetched"),
         },
     )
-    res_upd = runner.invoke(app, ["pricing", "update", "--source", "openrouter"])
+    res_upd = runner.invoke(app, ["pricing", "update", "--source", "openrouter", "--format", "json"])
     assert res_upd.exit_code == 0
+    upd_payload = json.loads(res_upd.stdout)
+    assert upd_payload["source"] == "openrouter"
+    assert upd_payload["rates_fetched"] == 1
     assert pricing_file.is_file()
 
     custom_pricing = tmp_path / "alt" / "custom-pricing.json"
@@ -186,19 +218,19 @@ def test_cli_quota_formats_and_failure_warning(tmp_path: Path, monkeypatch: pyte
 
     res_csv = runner.invoke(app, ["quota", "--no-refresh", "--format", "csv"])
     assert res_csv.exit_code == 0
-    assert "bucket_id,group_name,window_type" in res_csv.stdout
+    assert "bucket_id,group_name,window_type,window_start,reset_time,status,reset_early" in res_csv.stdout
     assert "gemini-weekly,Gemini Models,weekly" in res_csv.stdout
     assert "uncached_input,cache_read,output" not in res_csv.stdout
 
-    res_csv_tokens = runner.invoke(app, ["quota", "--no-refresh", "--tokens", "--format", "csv"])
-    assert res_csv_tokens.exit_code == 0
-    assert "calls,uncached_input,cache_read,output,total_tokens" in res_csv_tokens.stdout
-    assert ",1,1500,8500,400,10400," in res_csv_tokens.stdout
+    res_csv_detail = runner.invoke(app, ["quota", "--no-refresh", "--detail", "--format", "csv"])
+    assert res_csv_detail.exit_code == 0
+    assert "calls,uncached_input,cache_read,output,total_tokens" in res_csv_detail.stdout
+    assert ",1,1500,8500,400,10400," in res_csv_detail.stdout
 
-    res_tbl_tokens = runner.invoke(app, ["quota", "--no-refresh", "--tokens"], env={"COLUMNS": "160"})
-    assert res_tbl_tokens.exit_code == 0
-    for col in ("Uncached", "Cached", "Output", "Total", "1.5K", "8.5K", "400", "10.4K"):
-        assert col in res_tbl_tokens.stdout
+    res_tbl_detail = runner.invoke(app, ["quota", "--no-refresh", "--detail"], env={"COLUMNS": "180"})
+    assert res_tbl_detail.exit_code == 0
+    for col in ("Uncached", "Cached", "Output", "Total", "Implied 100%", "1.5K", "8.5K", "400", "10.4K"):
+        assert col in res_tbl_detail.stdout
 
     # Simulated failure surfaces warning on stderr and in table without dropping cached cycles.
     def _boom(**_kw: object) -> list[QuotaBucketSample]:
@@ -353,20 +385,19 @@ def test_cli_timing_flag_sort_and_csv_json(tmp_path: Path, monkeypatch: pytest.M
     assert "Uncached" in res_default.stdout
     assert "Out/s" not in res_default.stdout
 
-    # -t / --timing switches to timing breakdown
-    res_timing = runner.invoke(app, ["models", "-t"], env={"COLUMNS": "140"})
+    # -v timing / --view timing switches to timing breakdown
+    res_timing = runner.invoke(app, ["models", "-v", "timing"], env={"COLUMNS": "140"})
     assert res_timing.exit_code == 0
     for col in ("Model", "Tools", "Wait", "Active", "Out/s", "Timed", "1m 5s"):
         assert col in res_timing.stdout
 
-    # --costs and --timing are mutually exclusive
-    res_both = runner.invoke(app, ["models", "--costs", "--timing"])
-    assert res_both.exit_code == 1
+    # Invalid --view value is rejected cleanly
+    assert runner.invoke(app, ["models", "--view", "bogus"]).exit_code != 0
 
-    # Default CSV unchanged; --timing appends timing columns
+    # Default CSV unchanged; --view timing appends timing columns
     res_csv_default = runner.invoke(app, ["models", "--format", "csv"])
     assert "model_seconds" not in res_csv_default.stdout
-    res_csv_timing = runner.invoke(app, ["models", "--timing", "--format", "csv"])
+    res_csv_timing = runner.invoke(app, ["models", "--view", "timing", "--format", "csv"])
     expected_timing_hdr = (
         "model_seconds,tool_seconds,user_wait_seconds,active_seconds,timed_calls,output_tokens_per_sec"
     )
@@ -480,36 +511,36 @@ def test_cli_speed_excludes_heavy_media_and_short_calls_by_default(
     assert m["speed_excluded_short_calls"] == 1
 
     # Timing table footnote mentions both exclusions
-    res_tbl = runner.invoke(app, ["models", "-t"], env={"COLUMNS": "140"})
+    res_tbl = runner.invoke(app, ["models", "-v", "timing"], env={"COLUMNS": "140"})
     assert res_tbl.exit_code == 0
     assert "Out/s excludes 1 heavy-media (video/audio) and 1 short (<500 out) call(s)." in res_tbl.stdout
 
-    # --include-short-calls-speed includes call #2: (1000 + 100) / (10 + 10) = 55.0
-    res_short = runner.invoke(app, ["models", "--include-short-calls-speed", "--format", "json"])
+    # --speed-include short includes call #2: (1000 + 100) / (10 + 10) = 55.0
+    res_short = runner.invoke(app, ["models", "--speed-include", "short", "--format", "json"])
     assert res_short.exit_code == 0
     m_short = json.loads(res_short.stdout)[0]
     assert m_short["output_tokens_per_sec"] == pytest.approx(55.0)
     assert m_short["speed_excluded_heavy_media_calls"] == 1
     assert m_short["speed_excluded_short_calls"] == 0
 
-    # --include-heavy-media-speed includes call #3: (1000 + 1000) / (10 + 100) = 18.2
-    res_heavy = runner.invoke(app, ["models", "--include-heavy-media-speed", "--format", "json"])
+    # --speed-include media includes call #3: (1000 + 1000) / (10 + 100) = 18.2
+    res_heavy = runner.invoke(app, ["models", "--speed-include", "media", "--format", "json"])
     assert res_heavy.exit_code == 0
     m_heavy = json.loads(res_heavy.stdout)[0]
     assert m_heavy["output_tokens_per_sec"] == pytest.approx(18.2)
     assert m_heavy["speed_excluded_heavy_media_calls"] == 0
     assert m_heavy["speed_excluded_short_calls"] == 1
 
-    # Both flags together include all 3 calls: 2100 / 120 = 17.5
-    res_all = runner.invoke(
-        app,
-        ["models", "--include-heavy-media-speed", "--include-short-calls-speed", "--format", "json"],
-    )
-    assert res_all.exit_code == 0
-    m_all = json.loads(res_all.stdout)[0]
-    assert m_all["output_tokens_per_sec"] == pytest.approx(17.5)
-    assert m_all["speed_excluded_heavy_media_calls"] == 0
-    assert m_all["speed_excluded_short_calls"] == 0
+    # Repeated `--speed-include` flags and `--speed-include all` both include all 3 calls (2100 / 120 = 17.5)
+    for extra_args in (
+        ["--speed-include", "media", "--speed-include", "short"],
+        ["--speed-include", "all"],
+    ):
+        res_all = runner.invoke(app, ["models", *extra_args, "--format", "json"])
+        assert res_all.exit_code == 0
+        m_all = json.loads(res_all.stdout)[0]
+        assert m_all["output_tokens_per_sec"] == pytest.approx(17.5)
+        assert (m_all["speed_excluded_heavy_media_calls"], m_all["speed_excluded_short_calls"]) == (0, 0)
 
 
 def test_cli_speed_view_and_cost_per_call(
@@ -599,8 +630,8 @@ def test_cli_speed_view_and_cost_per_call(
     assert m["avg_output_per_call"] == pytest.approx(700.0)
     assert m["est_cost_per_call_usd"] is not None
 
-    # --speed renders per-call comparison table with p50/p90/Avg, Out/call, $/call, Out/s, and footnotes
-    res_speed = runner.invoke(app, ["models", "--speed"], env={"COLUMNS": "140"})
+    # --view speed renders per-call comparison table with p50/p90/Avg, Out/call, $/call, Out/s, and footnotes
+    res_speed = runner.invoke(app, ["models", "--view", "speed"], env={"COLUMNS": "140"})
     assert res_speed.exit_code == 0
     for token in (
         "Avg",
@@ -618,31 +649,27 @@ def test_cli_speed_view_and_cost_per_call(
     ):
         assert token in res_speed.stdout
 
-    # --costs includes $/call column and est_cost_per_call_usd in CSV
-    res_costs = runner.invoke(app, ["models", "--costs"], env={"COLUMNS": "140"})
+    # --view costs includes $/call column and est_cost_per_call_usd in CSV
+    res_costs = runner.invoke(app, ["models", "--view", "costs"], env={"COLUMNS": "140"})
     assert res_costs.exit_code == 0
     assert "$/call" in res_costs.stdout
-    res_costs_csv = runner.invoke(app, ["models", "--costs", "--format", "csv"])
+    res_costs_csv = runner.invoke(app, ["models", "--view", "costs", "--format", "csv"])
     assert res_costs_csv.exit_code == 0
     assert "est_cost_per_call_usd" in res_costs_csv.stdout
 
-    # --speed CSV emits all per-call columns; --timing CSV appends avg/p50/p90
-    res_speed_csv = runner.invoke(app, ["models", "--speed", "--format", "csv"])
+    # --view speed CSV emits all per-call columns; --view timing CSV appends avg/p50/p90
+    res_speed_csv = runner.invoke(app, ["models", "--view", "speed", "--format", "csv"])
     assert res_speed_csv.exit_code == 0
     assert (
         "timed_calls,avg_model_seconds,p50_model_seconds,p90_model_seconds,"
         "avg_output_per_call,est_cost_per_call_usd,output_tokens_per_sec"
     ) in res_speed_csv.stdout
-    res_timing_csv = runner.invoke(app, ["models", "--timing", "--format", "csv"])
+    res_timing_csv = runner.invoke(app, ["models", "--view", "timing", "--format", "csv"])
     assert res_timing_csv.exit_code == 0
     assert "output_tokens_per_sec,avg_model_seconds,p50_model_seconds,p90_model_seconds" in res_timing_csv.stdout
 
-    # Mutual exclusivity among --costs, --timing, --speed
-    assert runner.invoke(app, ["models", "--speed", "--timing"]).exit_code == 1
-    assert runner.invoke(app, ["models", "--speed", "--costs"]).exit_code == 1
-
-    # summary --speed includes p50/p90 in overview panel and renders Top Models in speed layout
-    res_sum_speed = runner.invoke(app, ["summary", "--speed"], env={"COLUMNS": "140"})
+    # summary --view speed includes p50/p90 in overview panel and renders Top Models in speed layout
+    res_sum_speed = runner.invoke(app, ["summary", "--view", "speed"], env={"COLUMNS": "140"})
     assert res_sum_speed.exit_code == 0
     for token in ("p50 10.0s", "p90 1m 22s", "Out/c"):
         assert token in res_sum_speed.stdout

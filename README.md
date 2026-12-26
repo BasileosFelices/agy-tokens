@@ -84,17 +84,18 @@ Once enabled in Antigravity App:
 # Overview dashboard
 agy-tokens summary
 agy-tokens summary --days 7
-agy-tokens summary --costs          # detailed input/cache/output API cost breakdown + $/call
-agy-tokens summary --timing         # model/tool/user-wait wall-clock time accounting
-agy-tokens summary --speed          # per-call latency (p50/p90/avg), out/call, $/call, and Out/s
+agy-tokens summary --view costs     # detailed input/cache/output API cost breakdown + $/call
+agy-tokens summary --view timing    # model/tool/user-wait wall-clock time accounting
+agy-tokens summary --view speed     # per-call latency (p50/p90/avg), out/call, $/call, and Out/s
 
 # Breakdowns
 agy-tokens days --days 14
 agy-tokens days --all
 agy-tokens days --by-model --days 7
 agy-tokens models
-agy-tokens models --costs
-agy-tokens models --speed           # compare models by p50/p90 s/call, verbosity, $/call, and Out/s
+agy-tokens models -v costs
+agy-tokens models -v speed          # compare models by p50/p90 s/call, verbosity, $/call, and Out/s
+agy-tokens models -v speed --speed-include all  # include heavy-media & short (<500 out) calls in Out/s
 agy-tokens projects
 agy-tokens conversations --limit 25
 agy-tokens conversations --project jpz --no-rollup
@@ -114,7 +115,7 @@ agy-tokens projects --format json
 
 # Live quota limits & weekly cycle history (uses zero-token `agy usage --json`)
 agy-tokens quota
-agy-tokens quota --refresh --costs    # poll now & show implied 100% weekly capacity
+agy-tokens quota --refresh --detail   # poll now, split token columns & show implied 100% capacity
 agy-tokens quota --group gemini --window weekly
 agy-tokens quota --format json
 
@@ -125,10 +126,10 @@ agy-tokens sync --remote                # opt-in: local sync -> merge remote -> 
 agy-tokens info
 
 # Multi-device snapshots (local files, shared folder, or Cloudflare R2 / S3)
-agy-tokens export -o ./macbook.agy-snapshot.json.gz
-agy-tokens merge ./vps.agy-snapshot.json.gz --dry-run
-agy-tokens export                       # uses sync.json / AGY_TOKENS_SYNC_TARGET
-agy-tokens merge                        # merges all other devices from sync target
+agy-tokens snapshot export -o ./macbook.agy-snapshot.json.gz
+agy-tokens snapshot merge ./vps.agy-snapshot.json.gz --dry-run
+agy-tokens snapshot export              # uses sync.json / AGY_TOKENS_SYNC_TARGET
+agy-tokens snapshot merge               # merges all other devices from sync target
 ```
 
 ## Multi-Device Sync (Local Folder, Cloudflare R2, or Any S3)
@@ -152,7 +153,7 @@ Create `sync.json` next to `usage.db` (e.g. `~/Library/Application Support/agy-t
 ```
 
 - `target` accepts either an `s3://<bucket>[/<prefix>]` URI (Cloudflare R2, AWS S3, MinIO, Backblaze B2, DigitalOcean Spaces) or a local/synced directory path (e.g. OneDrive, iCloud Drive, Syncthing).
-- `encryption_key` accepts either a `base64:<32-byte-key>` (direct AES-256-GCM) or any passphrase (derived via `scrypt`). You can also use `"encryption_key_file"` pointing to a `chmod 600` file. When configured, `export` encrypts automatically unless `--no-encrypt` is passed, and `merge` auto-detects encrypted snapshots.
+- `encryption_key` accepts either a `base64:<32-byte-key>` (direct AES-256-GCM) or any passphrase (derived via `scrypt`). You can also use `"encryption_key_file"` pointing to a `chmod 600` file. When configured, `snapshot export` encrypts automatically unless `--no-encrypt` is passed, and `snapshot merge` auto-detects encrypted snapshots.
 - Restrict permissions on `sync.json` (`chmod 600 sync.json`).
 
 ## Configuration (Environment Variables)

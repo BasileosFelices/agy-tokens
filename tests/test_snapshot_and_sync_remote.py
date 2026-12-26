@@ -563,6 +563,7 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
     res_exp = runner.invoke(
         app,
         [
+            "snapshot",
             "export",
             "--db",
             str(db_a),
@@ -611,7 +612,7 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
     assert res_local.exit_code == 0
     assert list(shared_dir.iterdir()) == [shared_dir / "device-a.agy-snapshot.json.gz.enc"]
 
-    # Opt-in `sync --remote` merges device-a and pushes device-b
+    # Opt-in `sync --remote --format json` merges device-a and pushes device-b with structured JSON
     res_remote = runner.invoke(
         app,
         [
@@ -625,16 +626,44 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
             str(sync_json),
             "--device",
             "device-b",
+            "--format",
+            "json",
         ],
     )
     assert res_remote.exit_code == 0, res_remote.output
+    remote_json = json.loads(res_remote.stdout)
+    assert (
+        remote_json["sync"]["transcripts_found"],
+        remote_json["quota"],
+        remote_json["remote_merge"]["totals"]["invocations_inserted"],
+        remote_json["remote_export"]["device_id"],
+    ) == (1, None, 1, "device-b")
     assert (shared_dir / "device-b.agy-snapshot.json.gz.enc").is_file()
+
+    # `snapshot merge --dry-run --format json` works under `snapshot` subcommand
+    res_merge = runner.invoke(
+        app,
+        [
+            "snapshot",
+            "merge",
+            "--dry-run",
+            "--db",
+            str(db_b),
+            "--sync-config",
+            str(sync_json),
+            "--device",
+            "device-b",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_merge.exit_code == 0, res_merge.output
+    assert json.loads(res_merge.stdout)["dry_run"] is True
 
     # Device B now has both conversations (1 local + 1 from device A)
     res_sum = runner.invoke(app, ["summary", "--db", str(db_b), "--format", "json"])
     assert res_sum.exit_code == 0
-    summary = json.loads(res_sum.stdout)
-    assert summary["totals"]["calls"] == 2
+    assert json.loads(res_sum.stdout)["totals"]["calls"] == 2
 
     # `info --format json` shows sync status + last export/import timestamps without exposing secrets
     res_info = runner.invoke(
@@ -642,14 +671,16 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
         ["info", "--db", str(db_b), "--sync-config", str(sync_json), "--format", "json"],
     )
     assert res_info.exit_code == 0
-    info_json = json.loads(res_info.stdout)
-    assert info_json["sync"]["configured"] is True
-    assert info_json["sync"]["encrypted"] is True
-    assert info_json["sync"]["last_export_at"] is not None
-    assert info_json["sync"]["last_export_target"] == str(shared_dir / "device-b.agy-snapshot.json.gz.enc")
-    assert info_json["sync"]["last_import_at"] is not None
-    assert info_json["sync"]["last_import_target"] == str(shared_dir)
-    assert info_json["sync"]["last_import_snapshots"] == 1
+    sync_info = json.loads(res_info.stdout)["sync"]
+    assert (
+        sync_info["configured"],
+        sync_info["encrypted"],
+        sync_info["last_export_target"],
+        sync_info["last_import_target"],
+        sync_info["last_import_snapshots"],
+    ) == (True, True, str(shared_dir / "device-b.agy-snapshot.json.gz.enc"), str(shared_dir), 1)
+    assert sync_info["last_export_at"] is not None
+    assert sync_info["last_import_at"] is not None
     assert "shared-test-passphrase" not in res_info.stdout
 
     # Table output also renders last export and last import cleanly
@@ -658,9 +689,7 @@ def test_cli_export_merge_sync_remote_and_info(tmp_path: Path, monkeypatch: pyte
         ["info", "--db", str(db_b), "--sync-config", str(sync_json)],
     )
     assert res_table.exit_code == 0
-    assert "last export" in res_table.stdout
-    assert "last import" in res_table.stdout
-    assert "1 snapshot" in res_table.stdout
+    assert all(token in res_table.stdout for token in ("last export", "last import", "1 snapshot"))
 
 
 def test_export_cleans_up_counterpart_when_switching_encryption_mode(tmp_path: Path) -> None:

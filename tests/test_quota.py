@@ -548,7 +548,7 @@ def test_unscheduled_mid_cycle_reset_splits_autonomously_with_inactivity_gap(tmp
 
         overview = query_quota_overview(conn, pricing=pricing, now_utc=now_active)
         console = Console(record=True, width=140)
-        render_quota(console, overview, tz=UTC, cost_detail=True)
+        render_quota(console, overview, tz=UTC, detail=True)
         rendered = console.export_text()
         assert "Reset early" in rendered
     finally:
