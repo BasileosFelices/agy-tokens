@@ -21,6 +21,9 @@ _INVOCATION_HEAVY_MEDIA_COL = "has_heavy_media"
 QUOTA_RESET_MATCH_TOLERANCE_SECONDS = 60
 QUOTA_SNAPSHOT_MIN_DELTA = 0.0005
 QUOTA_EXHAUSTED_EPS = 0.001
+QUOTA_RESET_JUMP_MIN_DELTA = 0.05
+QUOTA_RESET_FULL_THRESHOLD = 0.999
+QUOTA_RESET_FULL_JUMP_MIN_DELTA = 0.02
 DEFAULT_QUOTA_LEASE_SECONDS = 60
 _QUOTA_COOLDOWN_KEY = "quota_refresh_cooldown_until"
 _QUOTA_WORKER_LEASE_KEY = "quota_worker_active_until"
@@ -689,6 +692,20 @@ def upsert_sync_state(conn: sqlite3.Connection, state: SyncFileState) -> None:
     )
 
 
+_QUOTA_FLOAT_EPS = 1e-9
+
+
+def is_unscheduled_quota_reset_jump(prev_remaining: float, next_remaining: float) -> bool:
+    """Return True when `remaining_fraction` jumps upward enough to indicate a mid-cycle reset."""
+    delta = next_remaining - prev_remaining
+    if delta + _QUOTA_FLOAT_EPS >= QUOTA_RESET_JUMP_MIN_DELTA:
+        return True
+    return (
+        next_remaining + _QUOTA_FLOAT_EPS >= QUOTA_RESET_FULL_THRESHOLD
+        and delta + _QUOTA_FLOAT_EPS >= QUOTA_RESET_FULL_JUMP_MIN_DELTA
+    )
+
+
 def _compute_window_start(reset_time: str, window_type: str) -> str:
     reset_dt = parse_utc_timestamp(reset_time)
     duration = _WEEKLY_WINDOW if window_type == "weekly" else _FIVE_HOUR_WINDOW
@@ -906,6 +923,84 @@ def record_quota_poll_failure(
     )
 
 
+def _insert_quota_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    sampled_at: str,
+    sample: QuotaBucketSample,
+    reset_time: str | None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO quota_snapshots (
+            sampled_at, bucket_id, reset_time, window_type, group_name, remaining_fraction
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            sampled_at,
+            sample.bucket_id,
+            reset_time,
+            sample.window_type,
+            sample.group_name,
+            sample.remaining_fraction,
+        ),
+    )
+
+
+def _record_quota_snapshots(
+    conn: sqlite3.Connection,
+    *,
+    sample: QuotaBucketSample,
+    sampled_at: str,
+    canonical_reset: str | None,
+    prev_cycle_last_at: str | None,
+    prev_cycle_last_rem: float | None,
+) -> int:
+    prev_snap = conn.execute(
+        """
+        SELECT sampled_at, reset_time, remaining_fraction
+        FROM quota_snapshots
+        WHERE bucket_id = ?
+        ORDER BY sampled_at DESC, id DESC
+        LIMIT 1
+        """,
+        (sample.bucket_id,),
+    ).fetchone()
+
+    inserted = 0
+    if prev_snap is None:
+        _insert_quota_snapshot(conn, sampled_at=sampled_at, sample=sample, reset_time=canonical_reset)
+        return 1
+
+    prev_snap_at = str(prev_snap["sampled_at"])
+    prev_reset = str(prev_snap["reset_time"]) if prev_snap["reset_time"] is not None else None
+    prev_rem = float(prev_snap["remaining_fraction"])
+    if (
+        prev_reset == canonical_reset
+        and prev_cycle_last_at is not None
+        and prev_cycle_last_rem is not None
+        and prev_snap_at < prev_cycle_last_at < sampled_at
+        and is_unscheduled_quota_reset_jump(prev_rem, sample.remaining_fraction)
+    ):
+        # Preserve the pre-reset flat tail before recording an unscheduled reset jump.
+        tail_sample = QuotaBucketSample(
+            bucket_id=sample.bucket_id,
+            group_name=sample.group_name,
+            bucket_name=sample.bucket_name,
+            window_type=sample.window_type,
+            models_description=sample.models_description,
+            remaining_fraction=prev_cycle_last_rem,
+            reset_time=canonical_reset,
+        )
+        _insert_quota_snapshot(conn, sampled_at=prev_cycle_last_at, sample=tail_sample, reset_time=canonical_reset)
+        inserted += 1
+
+    if prev_reset != canonical_reset or abs(sample.remaining_fraction - prev_rem) >= QUOTA_SNAPSHOT_MIN_DELTA:
+        _insert_quota_snapshot(conn, sampled_at=sampled_at, sample=sample, reset_time=canonical_reset)
+        inserted += 1
+    return inserted
+
+
 def record_quota_poll_success(
     conn: sqlite3.Connection,
     samples: Sequence[QuotaBucketSample],
@@ -948,6 +1043,8 @@ def record_quota_poll_success(
         )
 
         canonical_reset = sample.reset_time
+        prev_cycle_last_at: str | None = None
+        prev_cycle_last_rem: float | None = None
         if sample.reset_time is not None:
             existing_cycle = _find_matching_cycle_reset(
                 conn,
@@ -992,6 +1089,8 @@ def record_quota_poll_success(
                 ex_min_rem = float(existing_cycle["min_remaining_fraction"])
                 ex_exhausted_at = str(existing_cycle["exhausted_at"]) if existing_cycle["exhausted_at"] else None
                 ex_count = int(existing_cycle["sample_count"])
+                prev_cycle_last_at = ex_last_at
+                prev_cycle_last_rem = ex_last_rem
 
                 first_at, first_rem = (
                     (sampled_at, sample.remaining_fraction) if sampled_at < ex_first_at else (ex_first_at, ex_first_rem)
@@ -1039,43 +1138,14 @@ def record_quota_poll_success(
                 )
             cycles_touched += 1
 
-        prev_snap = conn.execute(
-            """
-            SELECT reset_time, remaining_fraction
-            FROM quota_snapshots
-            WHERE bucket_id = ?
-            ORDER BY sampled_at DESC, id DESC
-            LIMIT 1
-            """,
-            (sample.bucket_id,),
-        ).fetchone()
-
-        should_insert = False
-        if prev_snap is None:
-            should_insert = True
-        else:
-            prev_reset = str(prev_snap["reset_time"]) if prev_snap["reset_time"] is not None else None
-            prev_rem = float(prev_snap["remaining_fraction"])
-            if prev_reset != canonical_reset or abs(sample.remaining_fraction - prev_rem) >= QUOTA_SNAPSHOT_MIN_DELTA:
-                should_insert = True
-
-        if should_insert:
-            conn.execute(
-                """
-                INSERT INTO quota_snapshots (
-                    sampled_at, bucket_id, reset_time, window_type, group_name, remaining_fraction
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sampled_at,
-                    sample.bucket_id,
-                    canonical_reset,
-                    sample.window_type,
-                    sample.group_name,
-                    sample.remaining_fraction,
-                ),
-            )
-            snapshots_inserted += 1
+        snapshots_inserted += _record_quota_snapshots(
+            conn,
+            sample=sample,
+            sampled_at=sampled_at,
+            canonical_reset=canonical_reset,
+            prev_cycle_last_at=prev_cycle_last_at,
+            prev_cycle_last_rem=prev_cycle_last_rem,
+        )
 
     _set_schema_meta(conn, "quota_last_attempt_at", sampled_at)
     _set_schema_meta(conn, "quota_last_success_at", sampled_at)

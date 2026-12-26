@@ -118,7 +118,8 @@ interface QuotaCycleRow extends TokenTotals {
   min_remaining_fraction: number;
   exhausted_at: string | null;
   sample_count: number;
-  status: 'active' | 'active_exhausted' | 'ended' | 'ended_exhausted';
+  status: 'active' | 'active_exhausted' | 'ended' | 'ended_exhausted' | 'reset_early';
+  reset_early?: boolean;
   time_left_seconds: number | null;
   unattributed_calls: number;
   est_unused_usd: number | null;
@@ -632,6 +633,7 @@ async function fetchQuotaRefresh(): Promise<void> {
       } else if (state.dashboard && dash.quota) {
         state.dashboard.quota = dash.quota;
       }
+      state.burndownCache = {};
       cacheQuotaBurndown(dash.quota);
     } else if (res.isError && qSeq === quotaReqSeq) {
       const msg = res.content?.find((c) => c.type === 'text')?.text ?? 'Quota refresh failed.';
@@ -1029,7 +1031,12 @@ function fmtCycleStatusBadge(c: QuotaCycleRow): string {
   const dur = fmtDurationCompact(c.time_left_seconds);
   if (c.status === 'active') return `<span class="quota-status quota-ok">${esc(dur)} left</span>`;
   if (c.status === 'active_exhausted') return `<span class="quota-status quota-low">Hit 0% · ${esc(dur)}</span>`;
-  if (c.status === 'ended_exhausted') return `<span class="quota-status quota-warn">Hit 0% · ${esc(dur)} early</span>`;
+  if (c.status === 'reset_early') return `<span class="quota-status c-muted">Reset early</span>`;
+  if (c.status === 'ended_exhausted') {
+    return c.reset_early
+      ? `<span class="quota-status quota-warn">Hit 0% · ${esc(dur)} · Reset early</span>`
+      : `<span class="quota-status quota-warn">Hit 0% · ${esc(dur)} early</span>`;
+  }
   return `<span class="quota-status c-muted">Ended</span>`;
 }
 
@@ -1109,15 +1116,22 @@ function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndown
     })
     .join('');
 
-  const statusTag = cycle.status === 'active' || cycle.status === 'active_exhausted' ? 'Active cycle' : `Ended ${fmtShortDate(cycle.reset_time)}`;
+  const statusTag =
+    cycle.status === 'active' || cycle.status === 'active_exhausted'
+      ? 'Active cycle'
+      : cycle.status === 'reset_early' || cycle.reset_early
+        ? `Reset early ${fmtShortDate(cycle.reset_time)}`
+        : `Ended ${fmtShortDate(cycle.reset_time)}`;
   const defaultReadout = `${fmtShortDate(lastPt.sampled_at)} · ${(lastPt.frac * 100).toFixed(1)}% left · ${((1 - lastPt.frac) * 100).toFixed(1)}% used`;
 
+  const durationSec = Math.max(0, Math.round(spanMs / 1000));
   const windowAxisLabel =
-    cycle.window_type === '5h'
+    cycle.window_type === '5h' && Math.abs(durationSec - 5 * 3600) <= 300
       ? '5-hour window'
-      : cycle.window_type === 'weekly'
+      : cycle.window_type === 'weekly' && Math.abs(durationSec - 7 * 86400) <= 3600
         ? '7-day window'
-        : `${cycle.window_type} window`;
+        : `${fmtDurationCompact(durationSec)} window`;
+  const axisSliceEnd = durationSec < 3 * 86400 ? 16 : 10;
 
   return `<section class="burndown-section">
     <div class="chart-header">
@@ -1137,9 +1151,9 @@ function renderBurndownChart(cycle: QuotaCycleRow | undefined, bd: QuotaBurndown
       <path d="${linePath}" class="bd-line" />
       ${showNow ? `<line x1="${nowX.toFixed(1)}" y1="${padT}" x2="${nowX.toFixed(1)}" y2="${padT + plotH}" class="bd-now" /><text x="${nowX.toFixed(1)}" y="${padT + 9}" text-anchor="${nowX > W - 50 ? 'end' : 'start'}" dx="${nowX > W - 50 ? -3 : 3}" class="bd-now-label">Now</text>` : ''}
       ${dotCircles}
-      <text x="${padL}" y="${H - 6}" text-anchor="start" class="bd-label">${esc(fmtShortDate(cycle.window_start).slice(5, 10))}</text>
+      <text x="${padL}" y="${H - 6}" text-anchor="start" class="bd-label">${esc(fmtShortDate(cycle.window_start).slice(5, axisSliceEnd))}</text>
       <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" class="bd-label">${esc(windowAxisLabel)}</text>
-      <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="bd-label">${esc(fmtShortDate(cycle.reset_time).slice(5, 10))}</text>
+      <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="bd-label">${esc(fmtShortDate(cycle.reset_time).slice(5, axisSliceEnd))}</text>
     </svg>
     <div class="chart-readout" id="bd-readout">${esc(defaultReadout)}</div>
   </section>`;

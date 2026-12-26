@@ -14,6 +14,7 @@ from agy_tokens.db import (
     acquire_quota_worker_lease,
     claim_quota_refresh_spawn,
     clear_quota_refresh_cooldown,
+    is_unscheduled_quota_reset_jump,
     load_quota_poll_status,
     open_db,
     record_quota_poll_failure,
@@ -433,3 +434,196 @@ def test_detached_spawn_flags_posix_and_windows(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     assert _detached_spawn_flags() == (0x200 | 0x08000000, False)
+
+
+def test_unscheduled_reset_jump_thresholds() -> None:
+    # Normal upward backend jitter (<5% and not returning to 100%) must not trigger.
+    assert is_unscheduled_quota_reset_jump(0.985, 0.994) is False
+    assert is_unscheduled_quota_reset_jump(0.933, 0.938) is False
+    assert is_unscheduled_quota_reset_jump(0.975, 0.995) is False
+    assert is_unscheduled_quota_reset_jump(0.985, 1.0) is False  # +1.5% < 2% even at 100%
+
+    # >= 5% jump always triggers regardless of destination remaining %.
+    assert is_unscheduled_quota_reset_jump(0.84, 0.99) is True
+    assert is_unscheduled_quota_reset_jump(0.20, 0.70) is True
+    assert is_unscheduled_quota_reset_jump(0.80, 0.85) is True
+
+    # >= 2% jump when returning to 100% (>= 0.999) triggers.
+    assert is_unscheduled_quota_reset_jump(0.98, 1.0) is True
+    assert is_unscheduled_quota_reset_jump(0.979, 1.0) is True
+    assert is_unscheduled_quota_reset_jump(0.975, 0.999) is True
+
+    # Decreases never trigger.
+    assert is_unscheduled_quota_reset_jump(0.90, 0.80) is False
+
+
+def test_unscheduled_mid_cycle_reset_splits_autonomously_with_inactivity_gap(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    pricing = PricingCatalog.bundled()
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(conn, ConversationUpsert(conversation_id="c1"))
+            upsert_invocations(
+                conn,
+                [
+                    # Pre-reset spend (Gemini Neon: 1M uncached $3 + 1M out $15 = $18)
+                    InvocationRecord(
+                        "c1", 1, "2026-12-23T22:00:00Z", "PLANNER", "gemini-4-neon-high", 1_000_000, 0, 1_000_000
+                    ),
+                    # Trailing pre-reset call right after last pre-reset poll (before long sleep gap)
+                    InvocationRecord("c1", 2, "2026-12-24T00:40:10Z", "PLANNER", "gemini-4-neon-high", 0, 0, 0),
+                    # First post-reset call right before post-reset poll (caused 1.0 -> 0.99)
+                    InvocationRecord("c1", 3, "2026-12-24T23:28:35Z", "PLANNER", "gemini-4-neon-high", 0, 0, 0),
+                    # Main post-reset spend ($36)
+                    InvocationRecord(
+                        "c1", 4, "2026-12-25T18:00:00Z", "PLANNER", "gemini-4-neon-high", 2_000_000, 0, 2_000_000
+                    ),
+                ],
+            )
+            reset = "2026-12-26T22:15:23Z"
+            # Pre-reset burn including small normal upward jitter (+0.88%) that must NOT split.
+            for ts, rem in (
+                ("2026-12-19T22:16:02Z", 1.0),
+                ("2026-12-20T22:42:02Z", 0.985),
+                ("2026-12-21T13:43:55Z", 0.9938),  # +0.88% jitter
+                ("2026-12-24T00:39:05Z", 0.85),
+                # Unscheduled reset occurred in the gap; first post-reset poll reads 99%
+                ("2026-12-24T23:28:54Z", 0.99),
+                ("2026-12-25T18:26:37Z", 0.70),
+            ):
+                record_quota_poll_success(
+                    conn,
+                    [QuotaBucketSample("gemini-weekly", "Gemini Models", "Weekly", "weekly", None, rem, reset)],
+                    sampled_at=ts,
+                )
+
+        now_active = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+        cycles = query_quota_cycles(conn, pricing=pricing, window_type="weekly", now_utc=now_active)
+        assert len(cycles) == 2
+
+        # Newest-first: active post-reset segment, then early-reset segment.
+        post, pre = cycles
+        assert post.status == "active"
+        assert post.reset_early is False
+        assert post.window_start == "2026-12-24T23:28:35Z"
+        assert post.reset_time == "2026-12-26T22:15:23Z"
+        assert post.totals.calls == 2
+        assert post.cost.total_usd == pytest.approx(36.0)
+        assert post.last_remaining_fraction == pytest.approx(0.70)
+        assert post.implied_capacity_usd == pytest.approx(36.0 / 0.30)
+
+        assert pre.status == "reset_early"
+        assert pre.reset_early is True
+        assert pre.window_start == "2026-12-19T22:15:23Z"
+        assert pre.reset_time == "2026-12-24T23:28:35Z"
+        assert pre.totals.calls == 2
+        assert pre.cost.total_usd == pytest.approx(18.0)
+        assert pre.last_remaining_fraction == pytest.approx(0.85)
+        assert pre.implied_capacity_usd == pytest.approx(18.0 / 0.15)
+
+        # Separate autonomous burndowns for both segments.
+        post_start, post_pts = query_quota_burndown(conn, bucket_id="gemini-weekly", reset_time=post.reset_time)
+        assert post_start == "2026-12-24T23:28:35Z"
+        assert [(p.sampled_at, p.remaining_fraction) for p in post_pts] == [
+            ("2026-12-24T23:28:35Z", 1.0),
+            ("2026-12-24T23:28:54Z", 0.99),
+            ("2026-12-25T18:26:37Z", 0.70),
+        ]
+
+        pre_start, pre_pts = query_quota_burndown(conn, bucket_id="gemini-weekly", reset_time=pre.reset_time)
+        assert pre_start == "2026-12-19T22:15:23Z"
+        assert [(p.sampled_at, p.remaining_fraction) for p in pre_pts] == [
+            ("2026-12-19T22:15:23Z", 1.0),
+            ("2026-12-19T22:16:02Z", 1.0),
+            ("2026-12-20T22:42:02Z", 0.985),
+            ("2026-12-21T13:43:55Z", 0.9938),
+            ("2026-12-24T00:39:05Z", 0.85),
+        ]
+
+        # Rich renderer shows the Reset early badge cleanly.
+        from rich.console import Console  # noqa: PLC0415
+
+        from agy_tokens.render import render_quota  # noqa: PLC0415
+
+        overview = query_quota_overview(conn, pricing=pricing, now_utc=now_active)
+        console = Console(record=True, width=140)
+        render_quota(console, overview, tz=UTC, cost_detail=True)
+        rendered = console.export_text()
+        assert "Reset early" in rendered
+    finally:
+        conn.close()
+
+
+def test_unscheduled_reset_to_full_at_two_percent_and_exhaustion_isolation(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    pricing = PricingCatalog.bundled()
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(conn, ConversationUpsert(conversation_id="c1"))
+            upsert_invocations(
+                conn,
+                [
+                    InvocationRecord("c1", 1, "2026-12-21T10:00:00Z", "PLANNER", "gemini-4-neon-high", 100_000, 0, 0),
+                    InvocationRecord("c1", 2, "2026-12-23T12:00:00Z", "PLANNER", "gemini-4-neon-high", 200_000, 0, 0),
+                ],
+            )
+            reset = "2026-12-26T12:00:00Z"
+            # Segment 1 hits 0% -> unscheduled reset -> Segment 2 uses 2.5% -> resets back to 100% -> Segment 3 active
+            for ts, rem in (
+                ("2026-12-20T12:00:00Z", 0.50),
+                ("2026-12-21T12:00:00Z", 0.0),
+                # Deduplicated flat poll at 0% before the reset should be preserved as flat tail!
+                ("2026-12-22T06:00:00Z", 0.0),
+                ("2026-12-22T12:00:00Z", 1.0),
+                ("2026-12-23T14:00:00Z", 0.975),
+                ("2026-12-24T00:00:00Z", 1.0),  # +2.5% at 100% triggers 2nd split
+                ("2026-12-25T12:00:00Z", 0.80),
+            ):
+                record_quota_poll_success(
+                    conn,
+                    [QuotaBucketSample("gemini-weekly", "Gemini Models", "Weekly", "weekly", None, rem, reset)],
+                    sampled_at=ts,
+                )
+
+        # Verify write-path preserved the closing 0% flat tail at 2026-12-22T06:00:00Z.
+        snap_times = [
+            (str(r["sampled_at"]), float(r["remaining_fraction"]))
+            for r in conn.execute("SELECT sampled_at, remaining_fraction FROM quota_snapshots ORDER BY sampled_at, id")
+        ]
+        assert ("2026-12-22T06:00:00Z", 0.0) in snap_times
+
+        cycles = query_quota_cycles(
+            conn,
+            pricing=pricing,
+            window_type="weekly",
+            now_utc=datetime(2026, 12, 26, 0, 0, 0, tzinfo=UTC),
+        )
+        assert len(cycles) == 3
+        seg3, seg2, seg1 = cycles
+
+        # Segment 1 was exhausted before its early reset; exhaustion must not leak to later segments.
+        assert seg1.status == "ended_exhausted"
+        assert seg1.reset_early is True
+        assert seg1.exhausted_at == "2026-12-21T12:00:00Z"
+        assert seg1.reset_time == "2026-12-22T12:00:00Z"
+        assert seg1.time_left_seconds == 86_400
+
+        # Segment 2 ended early when quota jumped 0.975 -> 1.0 at 2026-12-24T00:00:00Z.
+        assert seg2.status == "reset_early"
+        assert seg2.reset_early is True
+        assert seg2.exhausted_at is None
+        assert seg2.window_start == "2026-12-22T12:00:00Z"
+        assert seg2.reset_time == "2026-12-24T00:00:00Z"
+        assert seg2.totals.calls == 1
+
+        # Segment 3 is clean active cycle with no exhaustion.
+        assert seg3.status == "active"
+        assert seg3.reset_early is False
+        assert seg3.exhausted_at is None
+        assert seg3.min_remaining_fraction == pytest.approx(0.80)
+        assert seg3.window_start == "2026-12-24T00:00:00Z"
+        assert seg3.reset_time == reset
+    finally:
+        conn.close()

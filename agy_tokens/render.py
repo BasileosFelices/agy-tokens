@@ -1055,7 +1055,11 @@ def _fmt_cycle_status(row: QuotaCycleRow) -> Text:
         return Text(f"{dur} left", style="green")
     if row.status == "active_exhausted":
         return Text(f"Hit 0% · {dur}", style="red")
+    if row.status == "reset_early":
+        return Text("Reset early", style="dim")
     if row.status == "ended_exhausted":
+        if row.reset_early:
+            return Text(f"Hit 0% · {dur} · Reset early", style="yellow")
         return Text(f"Hit 0% · {dur} early", style="yellow")
     return Text("Ended", style="dim")
 

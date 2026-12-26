@@ -1439,6 +1439,7 @@ def quota(
                             "exhausted_at": c.exhausted_at,
                             "sample_count": c.sample_count,
                             "status": c.status,
+                            "reset_early": c.reset_early,
                             "time_left_seconds": c.time_left_seconds,
                             "unattributed_calls": c.unattributed_calls,
                             "est_unused_usd": round(c.est_unused_usd, 6) if c.est_unused_usd is not None else None,

@@ -13,10 +13,12 @@ from typing import Literal
 
 from agy_tokens.db import (
     QUOTA_EXHAUSTED_EPS,
+    QUOTA_RESET_FULL_THRESHOLD,
     QuotaPollStatus,
     RemoteSyncStatus,
     has_heavy_media_column,
     has_invocation_timing_columns,
+    is_unscheduled_quota_reset_jump,
     load_quota_poll_status,
     load_remote_sync_status,
 )
@@ -34,7 +36,7 @@ MIN_OUTPUT_TOKENS_FOR_SPEED = 500
 SortOrder = Literal["total", "recent", "output", "uncached", "time"]
 QuotaWindowFilter = Literal["weekly", "5h", "all"]
 QuotaGroupFilter = Literal["all", "gemini", "3p"]
-QuotaCycleStatus = Literal["active", "active_exhausted", "ended", "ended_exhausted"]
+QuotaCycleStatus = Literal["active", "active_exhausted", "ended", "ended_exhausted", "reset_early"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +310,7 @@ class QuotaCycleRow:
     est_unused_tokens: int | None
     implied_capacity_usd: float | None
     timing: TimingTotals = field(default_factory=TimingTotals)
+    reset_early: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1603,6 +1606,182 @@ def query_db_info(db_path: Path, hooks_file: Path, conn: sqlite3.Connection | No
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _CycleSegment:
+    """Internal autonomous cycle segment derived from a `quota_cycles` row and its snapshots."""
+
+    window_start: str
+    reset_time: str
+    scheduled_reset_time: str
+    first_sampled_at: str
+    last_sampled_at: str
+    first_remaining_fraction: float
+    last_remaining_fraction: float
+    min_remaining_fraction: float
+    exhausted_at: str | None
+    sample_count: int
+    reset_early: bool
+    points: tuple[QuotaBurndownPoint, ...]
+
+
+def _find_unscheduled_reset_boundary(
+    *,
+    prev_sampled_at: str,
+    curr_sampled_at: str,
+    curr_remaining_fraction: float,
+    group_inv_timestamps: Sequence[str],
+) -> str:
+    """Choose the split boundary in `(prev_sampled_at, curr_sampled_at]` for an unscheduled reset jump."""
+    if curr_remaining_fraction >= QUOTA_RESET_FULL_THRESHOLD:
+        return curr_sampled_at
+
+    in_gap = [ts for ts in group_inv_timestamps if prev_sampled_at < ts <= curr_sampled_at]
+    if not in_gap:
+        return curr_sampled_at
+
+    # Place the split at the first invocation after the largest inactivity gap.
+    anchors = [prev_sampled_at, *in_gap]
+    best_idx = 0
+    best_gap = -1.0
+    prev_dt = parse_utc_timestamp(anchors[0])
+    for idx in range(1, len(anchors)):
+        cur_dt = parse_utc_timestamp(anchors[idx])
+        gap = (cur_dt - prev_dt).total_seconds()
+        if gap >= best_gap:
+            best_gap = gap
+            best_idx = idx - 1
+        prev_dt = cur_dt
+    return in_gap[best_idx]
+
+
+def _find_reset_jump_indices(
+    snapshots: Sequence[QuotaBurndownPoint],
+    *,
+    scheduled_reset: str,
+) -> list[int]:
+    """Return indices where consecutive snapshots show an unscheduled mid-cycle reset jump."""
+    indices: list[int] = []
+    for idx in range(1, len(snapshots)):
+        prev_pt = snapshots[idx - 1]
+        curr_pt = snapshots[idx]
+        if prev_pt.sampled_at < curr_pt.sampled_at < scheduled_reset and is_unscheduled_quota_reset_jump(
+            prev_pt.remaining_fraction, curr_pt.remaining_fraction
+        ):
+            indices.append(idx)
+    return indices
+
+
+def _segment_quota_cycle(
+    cycle_row: sqlite3.Row,
+    snapshots: Sequence[QuotaBurndownPoint],
+    *,
+    group_inv_timestamps: Sequence[str],
+) -> list[_CycleSegment]:
+    """Split a raw `quota_cycles` row into autonomous segments on unscheduled mid-cycle resets."""
+    orig_start = str(cycle_row["window_start"])
+    scheduled_reset = str(cycle_row["reset_time"])
+    row_last_at = str(cycle_row["last_sampled_at"])
+    row_last_rem = float(cycle_row["last_remaining_fraction"])
+
+    split_indices = _find_reset_jump_indices(snapshots, scheduled_reset=scheduled_reset)
+    if not split_indices:
+        return [
+            _CycleSegment(
+                window_start=orig_start,
+                reset_time=scheduled_reset,
+                scheduled_reset_time=scheduled_reset,
+                first_sampled_at=str(cycle_row["first_sampled_at"]),
+                last_sampled_at=row_last_at,
+                first_remaining_fraction=float(cycle_row["first_remaining_fraction"]),
+                last_remaining_fraction=row_last_rem,
+                min_remaining_fraction=float(cycle_row["min_remaining_fraction"]),
+                exhausted_at=str(cycle_row["exhausted_at"]) if cycle_row["exhausted_at"] else None,
+                sample_count=int(cycle_row["sample_count"]),
+                reset_early=False,
+                points=tuple(snapshots),
+            ),
+        ]
+
+    split_times = [
+        _find_unscheduled_reset_boundary(
+            prev_sampled_at=snapshots[idx - 1].sampled_at,
+            curr_sampled_at=snapshots[idx].sampled_at,
+            curr_remaining_fraction=snapshots[idx].remaining_fraction,
+            group_inv_timestamps=group_inv_timestamps,
+        )
+        for idx in split_indices
+    ]
+    boundaries = [0, *split_indices, len(snapshots)]
+    num_segments = len(boundaries) - 1
+    segments: list[_CycleSegment] = []
+    for seg_idx in range(num_segments):
+        seg_pts = tuple(snapshots[boundaries[seg_idx] : boundaries[seg_idx + 1]])
+        is_last = seg_idx == num_segments - 1
+        seg_start = orig_start if seg_idx == 0 else split_times[seg_idx - 1]
+        seg_end = scheduled_reset if is_last else split_times[seg_idx]
+        last_at = seg_pts[-1].sampled_at
+        last_rem = seg_pts[-1].remaining_fraction
+        sample_count = len(seg_pts)
+        if is_last and row_last_at > last_at:
+            last_at = row_last_at
+            last_rem = row_last_rem
+            sample_count += 1
+        min_rem = min(*(p.remaining_fraction for p in seg_pts), last_rem)
+        exhausted_at = next((p.sampled_at for p in seg_pts if p.remaining_fraction <= QUOTA_EXHAUSTED_EPS), None)
+        if exhausted_at is None and last_rem <= QUOTA_EXHAUSTED_EPS:
+            exhausted_at = last_at
+        segments.append(
+            _CycleSegment(
+                window_start=seg_start,
+                reset_time=seg_end,
+                scheduled_reset_time=scheduled_reset,
+                first_sampled_at=seg_pts[0].sampled_at,
+                last_sampled_at=last_at,
+                first_remaining_fraction=seg_pts[0].remaining_fraction,
+                last_remaining_fraction=last_rem,
+                min_remaining_fraction=min_rem,
+                exhausted_at=exhausted_at,
+                sample_count=sample_count,
+                reset_early=not is_last,
+                points=seg_pts,
+            ),
+        )
+    return segments
+
+
+def _load_cycle_snapshots_map(
+    conn: sqlite3.Connection,
+    cycle_keys: Sequence[tuple[str, str]],
+) -> dict[tuple[str, str], list[QuotaBurndownPoint]]:
+    """Batch-load ordered `quota_snapshots` grouped by `(bucket_id, reset_time)`."""
+    if not cycle_keys or not _table_exists(conn, "quota_snapshots"):
+        return {}
+    buckets = sorted({bid for bid, _ in cycle_keys})
+    resets = sorted({rt for _, rt in cycle_keys})
+    b_ph = ",".join("?" for _ in buckets)
+    r_ph = ",".join("?" for _ in resets)
+    wanted = set(cycle_keys)
+    mapping: dict[tuple[str, str], list[QuotaBurndownPoint]] = {}
+    for row in conn.execute(
+        f"""
+        SELECT bucket_id, reset_time, sampled_at, remaining_fraction
+        FROM quota_snapshots
+        WHERE bucket_id IN ({b_ph}) AND reset_time IN ({r_ph})
+        ORDER BY sampled_at ASC, id ASC
+        """,  # noqa: S608
+        (*buckets, *resets),
+    ):
+        key = (str(row["bucket_id"]), str(row["reset_time"]))
+        if key in wanted:
+            mapping.setdefault(key, []).append(
+                QuotaBurndownPoint(
+                    sampled_at=str(row["sampled_at"]),
+                    remaining_fraction=float(row["remaining_fraction"]),
+                ),
+            )
+    return mapping
+
+
 def _compute_cycle_status(
     *,
     reset_time: str,
@@ -1611,8 +1790,19 @@ def _compute_cycle_status(
     exhausted_at: str | None,
     last_sampled_at: str,
     now_dt: datetime,
+    reset_early: bool = False,
+    scheduled_reset_time: str | None = None,
 ) -> tuple[QuotaCycleStatus, int | None]:
     reset_dt = parse_utc_timestamp(reset_time)
+    if reset_early:
+        if exhausted_at is not None or min_remaining_fraction <= QUOTA_EXHAUSTED_EPS:
+            ex_dt = parse_utc_timestamp(exhausted_at) if exhausted_at else parse_utc_timestamp(last_sampled_at)
+            waited = max(0, int((reset_dt - ex_dt).total_seconds()))
+            return "ended_exhausted", waited
+        sched_dt = parse_utc_timestamp(scheduled_reset_time) if scheduled_reset_time else reset_dt
+        saved = max(0, int((sched_dt - reset_dt).total_seconds()))
+        return "reset_early", saved
+
     if now_dt < reset_dt:
         time_left = max(0, int((reset_dt - now_dt).total_seconds()))
         status: QuotaCycleStatus = "active_exhausted" if last_remaining_fraction <= QUOTA_EXHAUSTED_EPS else "active"
@@ -1795,63 +1985,82 @@ def query_quota_cycles(
         (min_start, max_reset),
     ).fetchall()
 
+    inv_ts_by_group: dict[QuotaGroupKey, list[str]] = {"gemini": [], "3p": []}
+    for inv in inv_rows:
+        inv_group = classify_model_quota_group(str(inv["model"]))
+        if inv_group is not None:
+            inv_ts_by_group[inv_group].append(str(inv["created_at"]))
+
+    snapshots_map = _load_cycle_snapshots_map(
+        conn,
+        [(str(r["bucket_id"]), str(r["reset_time"])) for r, _ in filtered_cycles],
+    )
+
     now_dt = now_utc.astimezone(UTC) if now_utc is not None else utc_now()
     results: list[QuotaCycleRow] = []
     for row, gkey in filtered_cycles:
-        window_start = str(row["window_start"])
-        reset_time = str(row["reset_time"])
-        last_sampled_at = str(row["last_sampled_at"])
-        last_rem = float(row["last_remaining_fraction"])
-        min_rem = float(row["min_remaining_fraction"])
-        exhausted_at = str(row["exhausted_at"]) if row["exhausted_at"] else None
+        bucket_id = str(row["bucket_id"])
+        raw_reset = str(row["reset_time"])
+        snaps = snapshots_map.get((bucket_id, raw_reset), ())
+        group_ts = inv_ts_by_group[gkey] if gkey is not None else ()
+        segments = _segment_quota_cycle(row, snaps, group_inv_timestamps=group_ts)
 
-        totals, cost, timing, unattributed = _aggregate_cycle_usage(
-            inv_rows,
-            window_start=window_start,
-            reset_time=reset_time,
-            group_key=gkey,
-            pricing=pricing,
-        )
-        status, time_left_seconds = _compute_cycle_status(
-            reset_time=reset_time,
-            last_remaining_fraction=last_rem,
-            min_remaining_fraction=min_rem,
-            exhausted_at=exhausted_at,
-            last_sampled_at=last_sampled_at,
-            now_dt=now_dt,
-        )
-        est_unused_usd, est_unused_tokens, implied_cap = _estimate_unused_quota(
-            remaining_fraction=last_rem,
-            totals=totals,
-            cost=cost,
-        )
-        results.append(
-            QuotaCycleRow(
-                bucket_id=str(row["bucket_id"]),
+        for seg in segments:
+            totals, cost, timing, unattributed = _aggregate_cycle_usage(
+                inv_rows,
+                window_start=seg.window_start,
+                reset_time=seg.reset_time,
                 group_key=gkey,
-                group_name=str(row["group_name"]),
-                bucket_name=str(row["bucket_name"]),
-                window_type=str(row["window_type"]),
-                window_start=window_start,
-                reset_time=reset_time,
-                first_sampled_at=str(row["first_sampled_at"]),
-                last_sampled_at=last_sampled_at,
-                first_remaining_fraction=float(row["first_remaining_fraction"]),
-                last_remaining_fraction=last_rem,
-                min_remaining_fraction=min_rem,
-                exhausted_at=exhausted_at,
-                sample_count=int(row["sample_count"]),
-                status=status,
-                time_left_seconds=time_left_seconds,
+                pricing=pricing,
+            )
+            status, time_left_seconds = _compute_cycle_status(
+                reset_time=seg.reset_time,
+                last_remaining_fraction=seg.last_remaining_fraction,
+                min_remaining_fraction=seg.min_remaining_fraction,
+                exhausted_at=seg.exhausted_at,
+                last_sampled_at=seg.last_sampled_at,
+                now_dt=now_dt,
+                reset_early=seg.reset_early,
+                scheduled_reset_time=seg.scheduled_reset_time,
+            )
+            est_unused_usd, est_unused_tokens, implied_cap = _estimate_unused_quota(
+                remaining_fraction=seg.last_remaining_fraction,
                 totals=totals,
                 cost=cost,
-                unattributed_calls=unattributed,
-                est_unused_usd=est_unused_usd,
-                est_unused_tokens=est_unused_tokens,
-                implied_capacity_usd=implied_cap,
-                timing=timing,
-            ),
-        )
+            )
+            results.append(
+                QuotaCycleRow(
+                    bucket_id=bucket_id,
+                    group_key=gkey,
+                    group_name=str(row["group_name"]),
+                    bucket_name=str(row["bucket_name"]),
+                    window_type=str(row["window_type"]),
+                    window_start=seg.window_start,
+                    reset_time=seg.reset_time,
+                    first_sampled_at=seg.first_sampled_at,
+                    last_sampled_at=seg.last_sampled_at,
+                    first_remaining_fraction=seg.first_remaining_fraction,
+                    last_remaining_fraction=seg.last_remaining_fraction,
+                    min_remaining_fraction=seg.min_remaining_fraction,
+                    exhausted_at=seg.exhausted_at,
+                    sample_count=seg.sample_count,
+                    status=status,
+                    time_left_seconds=time_left_seconds,
+                    totals=totals,
+                    cost=cost,
+                    unattributed_calls=unattributed,
+                    est_unused_usd=est_unused_usd,
+                    est_unused_tokens=est_unused_tokens,
+                    implied_capacity_usd=implied_cap,
+                    timing=timing,
+                    reset_early=seg.reset_early,
+                ),
+            )
+
+    results.sort(key=lambda c: c.bucket_id)
+    results.sort(key=lambda c: c.reset_time, reverse=True)
+    if limit > 0:
+        results = results[:limit]
     return tuple(results)
 
 
@@ -1861,26 +2070,40 @@ def query_quota_burndown(
     bucket_id: str,
     reset_time: str,
 ) -> tuple[str | None, tuple[QuotaBurndownPoint, ...]]:
-    """Return `(window_start, ordered_points)` for a single cycle's burndown chart."""
+    """Return `(window_start, ordered_points)` for a single cycle (or split segment) burndown chart."""
     if not _table_exists(conn, "quota_cycles"):
         return None, ()
 
     cycle = conn.execute(
         """
-        SELECT window_start, last_sampled_at, last_remaining_fraction
+        SELECT bucket_id, reset_time, window_start, group_name,
+               first_sampled_at, last_sampled_at,
+               first_remaining_fraction, last_remaining_fraction,
+               min_remaining_fraction, exhausted_at, sample_count
         FROM quota_cycles
         WHERE bucket_id = ? AND reset_time = ?
         """,
         (bucket_id, reset_time),
     ).fetchone()
     if cycle is None:
+        cycle = conn.execute(
+            """
+            SELECT bucket_id, reset_time, window_start, group_name,
+                   first_sampled_at, last_sampled_at,
+                   first_remaining_fraction, last_remaining_fraction,
+                   min_remaining_fraction, exhausted_at, sample_count
+            FROM quota_cycles
+            WHERE bucket_id = ? AND window_start < ? AND reset_time > ?
+            ORDER BY reset_time ASC
+            LIMIT 1
+            """,
+            (bucket_id, reset_time, reset_time),
+        ).fetchone()
+    if cycle is None:
         return None, ()
 
-    window_start = str(cycle["window_start"])
-    last_sampled_at = str(cycle["last_sampled_at"])
-    last_rem = float(cycle["last_remaining_fraction"])
-
-    points: list[QuotaBurndownPoint] = []
+    raw_reset = str(cycle["reset_time"])
+    snaps: list[QuotaBurndownPoint] = []
     if _table_exists(conn, "quota_snapshots"):
         rows = conn.execute(
             """
@@ -1889,24 +2112,52 @@ def query_quota_burndown(
             WHERE bucket_id = ? AND reset_time = ?
             ORDER BY sampled_at ASC, id ASC
             """,
-            (bucket_id, reset_time),
+            (bucket_id, raw_reset),
         ).fetchall()
-        points = [
+        snaps = [
             QuotaBurndownPoint(sampled_at=str(r["sampled_at"]), remaining_fraction=float(r["remaining_fraction"]))
             for r in rows
         ]
 
+    group_inv_ts: list[str] = []
+    if _find_reset_jump_indices(snaps, scheduled_reset=raw_reset):
+        gkey = bucket_quota_group(bucket_id, str(cycle["group_name"]))
+        if gkey is not None and _table_exists(conn, "invocations"):
+            inv_rows = conn.execute(
+                """
+                SELECT created_at, model
+                FROM invocations
+                WHERE created_at >= ? AND created_at < ?
+                ORDER BY created_at ASC
+                """,
+                (str(cycle["window_start"]), raw_reset),
+            ).fetchall()
+            group_inv_ts = [
+                str(r["created_at"]) for r in inv_rows if classify_model_quota_group(str(r["model"])) == gkey
+            ]
+
+    segments = _segment_quota_cycle(cycle, snaps, group_inv_timestamps=group_inv_ts)
+    target = next((seg for seg in segments if seg.reset_time == reset_time), None)
+    if target is None:
+        return None, ()
+
+    points = list(target.points)
     if not points:
         points = [
-            QuotaBurndownPoint(sampled_at=window_start, remaining_fraction=1.0),
-            QuotaBurndownPoint(sampled_at=last_sampled_at, remaining_fraction=last_rem),
+            QuotaBurndownPoint(sampled_at=target.window_start, remaining_fraction=1.0),
+            QuotaBurndownPoint(sampled_at=target.last_sampled_at, remaining_fraction=target.last_remaining_fraction),
         ]
     else:
-        if points[0].sampled_at > window_start:
-            points.insert(0, QuotaBurndownPoint(sampled_at=window_start, remaining_fraction=1.0))
-        if last_sampled_at > points[-1].sampled_at:
-            points.append(QuotaBurndownPoint(sampled_at=last_sampled_at, remaining_fraction=last_rem))
-    return window_start, tuple(points)
+        if points[0].sampled_at > target.window_start:
+            points.insert(0, QuotaBurndownPoint(sampled_at=target.window_start, remaining_fraction=1.0))
+        if target.last_sampled_at > points[-1].sampled_at:
+            points.append(
+                QuotaBurndownPoint(
+                    sampled_at=target.last_sampled_at,
+                    remaining_fraction=target.last_remaining_fraction,
+                ),
+            )
+    return target.window_start, tuple(points)
 
 
 def query_quota_overview(
