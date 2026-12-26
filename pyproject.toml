@@ -45,6 +45,19 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["agy_tokens"]
 
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/.gitattributes",
+    "/.github",
+    "/.gitignore",
+    "/.python-version",
+    "/PUBLISHING.md",
+    "/prek.toml",
+    "/tests",
+    "/ui",
+    "/uv.lock",
+]
+
 [dependency-groups]
 dev = [
     "prek>=0.3.0",
