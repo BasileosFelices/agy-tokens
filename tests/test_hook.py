@@ -237,3 +237,59 @@ def test_hook_captures_final_planner_model_seconds_and_caps_sleep_gap(
         assert row["model_seconds"] == 14
     finally:
         conn.close()
+
+
+def test_hook_debug_log_is_opt_in_and_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "usage.db"
+    proj_dir = tmp_path / "projects"
+    proj_dir.mkdir()
+    conv_id = "cccc0000-0000-0000-0000-000000000123"
+    monkeypatch.setenv("AGY_TOKENS_DB", str(db_path))
+    monkeypatch.setenv("AGY_PROJECTS_DIR", str(proj_dir))
+    monkeypatch.setenv("AGY_TOKENS_DISABLE_QUOTA_HOOK", "1")
+    monkeypatch.delenv("AGY_TOKENS_HOOK_DEBUG_LOG", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CSRF_TOKEN", "super-secret-csrf")
+    monkeypatch.delenv("ANTIGRAVITY_LS_ADDRESS", raising=False)
+
+    payload = json.dumps(
+        {
+            "hookEventName": "Stop",
+            "conversationId": conv_id,
+            "rootConversationId": "cccc0000-0000-0000-0000-000000000000",
+            "lastUserInput": "secret prompt text",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        },
+    )
+
+    log_path = tmp_path / hook.HOOK_DEBUG_LOG_FILENAME
+    flag_path = tmp_path / hook.HOOK_DEBUG_FLAG_FILENAME
+
+    # Off by default: no flag file -> no log created.
+    hook.handle_hook_payload(payload)
+    assert not log_path.exists()
+
+    # Enabled via local flag file next to usage.db.
+    flag_path.write_text("", encoding="utf-8")
+    hook.handle_hook_payload(payload)
+    assert log_path.is_file()
+    raw_log = log_path.read_text(encoding="utf-8")
+    assert "super-secret-csrf" not in raw_log
+    assert "secret prompt text" not in raw_log
+
+    entry = json.loads(raw_log.strip())
+    assert entry["outcome"] == "skipped_no_transcript_path"
+    assert entry["event"] == "Stop"
+    assert entry["conversation_id"] == conv_id
+    assert entry["root_conversation_id"] == "cccc0000-0000-0000-0000-000000000000"
+    assert entry["termination_reason"] == "NO_TOOL_CALL"
+    assert entry["has_csrf_token"] is True
+    assert entry["has_ls_address"] is False
+
+    # Removing the flag file disables logging again.
+    flag_path.unlink()
+    hook.handle_hook_payload(payload)
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 1

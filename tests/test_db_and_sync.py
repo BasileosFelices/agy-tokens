@@ -637,3 +637,269 @@ def test_per_call_latency_percentiles_and_verbosity_across_queries(tmp_path: Pat
         )
     finally:
         ro.close()
+
+
+def test_sync_links_swarm_children_multihop_without_api(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    root_id = "11111111-1111-1111-1111-111111111111"
+    # Give worker1 a UUID sorting AFTER helper2 to prove order-independence.
+    helper_id = "22222222-2222-2222-2222-222222222222"
+    worker_id = "99999999-9999-9999-9999-999999999999"
+
+    _write_transcript(
+        tmp_path / "brain",
+        helper_id,
+        [
+            {
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-26T20:02:00Z",
+                "content": f"[Message] sender={worker_id} task",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T20:02:05Z",
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 500,
+                "cache_read_tokens": 1000,
+                "output_tokens": 100,
+            },
+        ],
+    )
+    _write_transcript(
+        tmp_path / "brain",
+        worker_id,
+        [
+            {
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-26T20:01:00Z",
+                "content": f"[Message] sender={root_id} task",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T20:01:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 800,
+                "cache_read_tokens": 2000,
+                "output_tokens": 200,
+                "tool_calls": [{"name": "swarm", "args": {"action": '"add"', "name": '"helper-1"'}}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-26T20:01:06Z",
+                "content": (
+                    "Created At: 2026-12-26T21:01:06+01:00\n"
+                    "Completed At: 2026-12-26T21:01:07+01:00\n"
+                    + json.dumps({"status": "added", "name": "helper-1", "conversation_id": helper_id})
+                ),
+            },
+        ],
+    )
+    root_path = _write_transcript(
+        tmp_path / "brain",
+        root_id,
+        [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-26T20:00:00Z",
+                "content": "<USER_REQUEST>Run swarm</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-26T20:00:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 1200,
+                "cache_read_tokens": 3000,
+                "output_tokens": 300,
+                "tool_calls": [{"name": "swarm", "args": {"action": '"add"', "name": '"auditor"'}}],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "created_at": "2026-12-26T20:00:06Z",
+                "content": (
+                    "Created At: 2026-12-26T21:00:06+01:00\n"
+                    "Completed At: 2026-12-26T21:00:07+01:00\n"
+                    + json.dumps({"status": "added", "name": "auditor", "conversation_id": worker_id})
+                ),
+            },
+        ],
+    )
+
+    # Seed root's project via hook-style single sync (no API).
+    sync_single_transcript(
+        cfg,
+        transcript_path=root_path,
+        conversation_id=root_id,
+        workspace_paths=[str(tmp_path / "proj-arc")],
+        use_api=False,
+    )
+    sync_all(cfg, use_api=False)
+
+    conn = open_db(cfg.db_path, readonly=True)
+    try:
+        rows = {
+            r["conversation_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT conversation_id, root_conversation_id, parent_conversation_id, is_subagent, "
+                "project_name, title, title_source FROM conversations",
+            )
+        }
+        assert rows[worker_id]["root_conversation_id"] == root_id
+        assert rows[worker_id]["parent_conversation_id"] == root_id
+        assert rows[worker_id]["is_subagent"] == 1
+        assert rows[worker_id]["project_name"] == "proj-arc"
+        assert (rows[worker_id]["title"], rows[worker_id]["title_source"]) == ("auditor", "agent_name")
+
+        assert rows[helper_id]["root_conversation_id"] == root_id
+        assert rows[helper_id]["parent_conversation_id"] == worker_id
+        assert rows[helper_id]["is_subagent"] == 1
+        assert rows[helper_id]["project_name"] == "proj-arc"
+        assert (rows[helper_id]["title"], rows[helper_id]["title_source"]) == ("helper-1", "agent_name")
+
+        rolled = query_by_conversation(conn, QueryFilter(tz=UTC), rollup_subagents=True)
+        assert len(rolled) == 1
+        assert rolled[0].conversation_id == root_id
+        assert rolled[0].subagent_count == 2
+        assert rolled[0].totals.calls == 3
+    finally:
+        conn.close()
+
+
+def test_agent_name_never_downgrades_higher_priority_titles(tmp_path: Path) -> None:
+    conn = open_db(tmp_path / "usage.db")
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(conversation_id="c1", title="worker-a", title_source="agent_name"),
+            )
+            upsert_conversation(
+                conn,
+                ConversationUpsert(conversation_id="c1", title="Prompt title", title_source="transcript"),
+            )
+            upsert_conversation(
+                conn,
+                ConversationUpsert(conversation_id="c1", title="worker-a", title_source="agent_name"),
+            )
+        row = conn.execute("SELECT title, title_source FROM conversations WHERE conversation_id = 'c1'").fetchone()
+        assert (row["title"], row["title_source"]) == ("Prompt title", "transcript")
+    finally:
+        conn.close()
+
+
+def test_sync_retries_get_conversation_only_for_unenriched_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agy_tokens.api import ApiConversationMeta  # noqa: PLC0415
+
+    cfg = _make_config(tmp_path)
+    root_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    missing_sub_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    done_sub_id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+
+    for cid in (root_id, missing_sub_id, done_sub_id):
+        _write_transcript(
+            tmp_path / "brain",
+            cid,
+            [
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-26T20:00:00Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 100,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 50,
+                },
+            ],
+        )
+
+    # First sync without API leaves all rows with project_id=NULL.
+    sync_all(cfg, use_api=False)
+    conn = open_db(cfg.db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(
+                conn,
+                ConversationUpsert(
+                    conversation_id=done_sub_id,
+                    root_conversation_id=root_id,
+                    parent_conversation_id=root_id,
+                    project_id="proj-1",
+                    project_name="Proj One",
+                    project_is_authoritative=True,
+                ),
+            )
+    finally:
+        conn.close()
+
+    requested_ids: list[str] = []
+
+    class _FakeClient:
+        def list_conversations(self, *, include_archived: bool = True) -> dict[str, ApiConversationMeta]:
+            assert include_archived is True
+            return {
+                root_id: ApiConversationMeta(
+                    conversation_id=root_id,
+                    root_conversation_id=root_id,
+                    parent_conversation_id=None,
+                    project_id="proj-1",
+                    title="Root Conv",
+                    title_source="api_title",
+                    create_time=None,
+                    update_time=None,
+                ),
+            }
+
+        def get_conversation(self, conversation_id: str) -> ApiConversationMeta | None:
+            requested_ids.append(conversation_id)
+            if conversation_id == missing_sub_id:
+                return ApiConversationMeta(
+                    conversation_id=missing_sub_id,
+                    root_conversation_id=root_id,
+                    parent_conversation_id=root_id,
+                    project_id="proj-1",
+                    title=None,
+                    title_source=None,
+                    create_time=None,
+                    update_time=None,
+                )
+            return None
+
+    monkeypatch.setattr(
+        "agy_tokens.sync.ConversationApiClient.from_env",
+        classmethod(lambda _cls, **_kw: _FakeClient()),
+    )
+
+    # Incremental sync (force=False) retries missing_sub_id, NOT done_sub_id.
+    sync_all(cfg, force=False, use_api=True)
+    assert requested_ids == [missing_sub_id]
+
+    conn = open_db(cfg.db_path, readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT root_conversation_id, parent_conversation_id, is_subagent, project_id "
+            "FROM conversations WHERE conversation_id = ?",
+            (missing_sub_id,),
+        ).fetchone()
+        assert (row["root_conversation_id"], row["parent_conversation_id"], row["is_subagent"], row["project_id"]) == (
+            root_id,
+            root_id,
+            1,
+            "proj-1",
+        )
+    finally:
+        conn.close()
+
+    # Subsequent incremental sync no longer retries missing_sub_id either.
+    requested_ids.clear()
+    sync_all(cfg, force=False, use_api=True)
+    assert requested_ids == []

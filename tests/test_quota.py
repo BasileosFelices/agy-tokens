@@ -437,24 +437,84 @@ def test_detached_spawn_flags_posix_and_windows(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_unscheduled_reset_jump_thresholds() -> None:
-    # Normal upward backend jitter (<5% and not returning to 100%) must not trigger.
+    # Normal upward backend jitter (<5% and not returning near 100%) must not trigger.
     assert is_unscheduled_quota_reset_jump(0.985, 0.994) is False
     assert is_unscheduled_quota_reset_jump(0.933, 0.938) is False
     assert is_unscheduled_quota_reset_jump(0.975, 0.995) is False
-    assert is_unscheduled_quota_reset_jump(0.985, 1.0) is False  # +1.5% < 2% even at 100%
+    assert is_unscheduled_quota_reset_jump(0.985, 1.0) is False  # +1.5% < 2.5% even at 100%
+    assert is_unscheduled_quota_reset_jump(0.98, 1.0) is False  # +2.0% < 2.5%
+    assert is_unscheduled_quota_reset_jump(0.979, 1.0) is False  # +2.1% < 2.5%
+    assert is_unscheduled_quota_reset_jump(0.975, 0.999) is False  # +2.4% < 2.5%
+    assert is_unscheduled_quota_reset_jump(0.97, 0.9949) is False  # +2.49% < 2.5%
+    assert is_unscheduled_quota_reset_jump(0.96, 0.9849) is False  # below 98.5% threshold
 
     # >= 5% jump always triggers regardless of destination remaining %.
     assert is_unscheduled_quota_reset_jump(0.84, 0.99) is True
     assert is_unscheduled_quota_reset_jump(0.20, 0.70) is True
     assert is_unscheduled_quota_reset_jump(0.80, 0.85) is True
 
-    # >= 2% jump when returning to 100% (>= 0.999) triggers.
-    assert is_unscheduled_quota_reset_jump(0.98, 1.0) is True
-    assert is_unscheduled_quota_reset_jump(0.979, 1.0) is True
-    assert is_unscheduled_quota_reset_jump(0.975, 0.999) is True
+    # >= 2.5% jump when returning near 100% (>= 0.985) triggers.
+    assert is_unscheduled_quota_reset_jump(0.975, 1.0) is True
+    assert is_unscheduled_quota_reset_jump(0.96, 0.985) is True
+    assert is_unscheduled_quota_reset_jump(0.953628, 0.998589) is True  # +4.50% to 99.86%
 
     # Decreases never trigger.
     assert is_unscheduled_quota_reset_jump(0.90, 0.80) is False
+
+
+def test_unscheduled_near_full_reset_splits_at_first_post_reset_invocation(tmp_path: Path) -> None:
+    db_path = tmp_path / "usage.db"
+    pricing = PricingCatalog.bundled()
+    conn = open_db(db_path)
+    try:
+        with write_transaction(conn):
+            upsert_conversation(conn, ConversationUpsert(conversation_id="c1"))
+            upsert_invocations(
+                conn,
+                [
+                    InvocationRecord(
+                        "c1", 1, "2026-12-28T12:33:00Z", "PLANNER", "gemini-4-neon-high", 100_000, 0, 10_000
+                    ),
+                    # First call after reset drops remaining from 1.0 to 0.9986 (< 0.999) before poll.
+                    InvocationRecord(
+                        "c1", 2, "2026-12-28T21:36:41Z", "PLANNER", "gemini-4-neon-high", 20_000, 0, 1_000
+                    ),
+                ],
+            )
+            reset = "2027-01-02T22:15:23Z"
+            for ts, rem in (
+                ("2026-12-28T10:25:33Z", 0.9877),
+                ("2026-12-28T12:33:07Z", 0.953628),
+                ("2026-12-28T21:37:46Z", 0.998589),
+                ("2026-12-28T22:08:43Z", 0.973875),
+            ):
+                record_quota_poll_success(
+                    conn,
+                    [QuotaBucketSample("gemini-weekly", "Gemini Models", "Weekly", "weekly", None, rem, reset)],
+                    sampled_at=ts,
+                )
+
+        cycles = query_quota_cycles(
+            conn,
+            pricing=pricing,
+            window_type="weekly",
+            now_utc=datetime(2026, 12, 28, 22, 15, 0, tzinfo=UTC),
+        )
+        assert len(cycles) == 2
+        post, pre = cycles
+        assert post.status == "active"
+        assert post.reset_early is False
+        assert post.window_start == "2026-12-28T21:36:41Z"
+        assert post.totals.calls == 1
+
+        assert pre.status == "reset_early"
+        assert pre.reset_early is True
+        assert pre.reset_time == "2026-12-28T21:36:41Z"
+        assert pre.totals.calls == 1
+        assert pre.implied_capacity_usd is None
+        assert pre.est_unused_usd is None
+    finally:
+        conn.close()
 
 
 def test_unscheduled_mid_cycle_reset_splits_autonomously_with_inactivity_gap(tmp_path: Path) -> None:

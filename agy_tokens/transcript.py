@@ -16,6 +16,10 @@ _STRIP_BLOCK_RE = re.compile(
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 _COMPLETED_AT_RE = re.compile(r"Completed At:\s*(\S+)")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SWARM_ADDED_ID_RE = re.compile(r'"conversation_id"\s*:\s*"([0-9a-fA-F-]{36})"')
+_SWARM_ADDED_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
+_SUBAGENT_CREATED_MARKER = "Created the following subagent:"
 _TOKEN_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 _CONTINUATION_STEP_TYPES = frozenset({"PLANNER_RESPONSE", "SYSTEM_MESSAGE", "ERROR_MESSAGE", "CHECKPOINT"})
 _USER_WAIT_TOOL_NAMES = frozenset({"ask_question"})
@@ -45,6 +49,15 @@ class InvocationRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SpawnedChild:
+    """Child conversation discovered from a parent transcript's `swarm` or `invoke_subagent` output."""
+
+    conversation_id: str
+    agent_name: str | None = None
+    workspace_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedTranscript:
     """Parsed token invocations and fallback metadata from one transcript file."""
 
@@ -55,6 +68,7 @@ class ParsedTranscript:
     last_seen_at: str | None
     bad_lines: int
     last_step_is_open_planner: bool = False
+    spawned_children: tuple[SpawnedChild, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +144,126 @@ def _extract_tool_names(raw_tool_calls: object) -> tuple[str, ...]:
         else:
             names.append("")
     return tuple(names)
+
+
+def _unquote_tool_arg_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':  # noqa: PLR2004
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+        if isinstance(decoded, str):
+            cleaned = decoded.strip()
+            return cleaned or None
+    return stripped
+
+
+def _extract_pending_tool_calls(raw_tool_calls: object) -> list[tuple[str, dict[str, object]]]:
+    if not isinstance(raw_tool_calls, list):
+        return []
+    result: list[tuple[str, dict[str, object]]] = []
+    for item in raw_tool_calls:
+        if not isinstance(item, dict):
+            result.append(("", {}))
+            continue
+        raw_name = item.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+        raw_args = item.get("args")
+        args = raw_args if isinstance(raw_args, dict) else {}
+        result.append((name, args))
+    return result
+
+
+def _clean_agent_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = _WHITESPACE_RE.sub(" ", value).strip()
+    if not cleaned:
+        return None
+    return cleaned if len(cleaned) <= 120 else cleaned[:119].rstrip() + "…"  # noqa: PLR2004
+
+
+def _extract_swarm_child(content: str, tool_args: dict[str, object]) -> SpawnedChild | None:
+    if '"status"' not in content or '"added"' not in content or '"conversation_id"' not in content:
+        return None
+
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{") or '"added"' not in stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or payload.get("status") != "added":
+            continue
+        cid = payload.get("conversation_id")
+        if isinstance(cid, str) and _UUID_RE.match(cid.strip()):
+            name = _clean_agent_name(payload.get("name")) or _clean_agent_name(
+                _unquote_tool_arg_str(tool_args.get("name")),
+            )
+            return SpawnedChild(conversation_id=cid.strip(), agent_name=name)
+
+    # Fallback when Antigravity truncates a long swarm JSON response line.
+    if re.search(r'"status"\s*:\s*"added"', content):
+        id_match = _SWARM_ADDED_ID_RE.search(content)
+        if id_match is not None:
+            name_match = _SWARM_ADDED_NAME_RE.search(content)
+            name = _clean_agent_name(name_match.group(1)) if name_match is not None else None
+            if name is None:
+                name = _clean_agent_name(_unquote_tool_arg_str(tool_args.get("name")))
+            return SpawnedChild(conversation_id=id_match.group(1), agent_name=name)
+    return None
+
+
+def _extract_subagent_child(content: str, tool_args: dict[str, object]) -> SpawnedChild | None:
+    marker_idx = content.find(_SUBAGENT_CREATED_MARKER)
+    if marker_idx < 0:
+        return None
+    tail = content[marker_idx + len(_SUBAGENT_CREATED_MARKER) :].lstrip()
+    if not tail.startswith("{"):
+        return None
+    try:
+        payload, _end = json.JSONDecoder().raw_decode(tail)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    cid = payload.get("conversationId")
+    if not isinstance(cid, str) or not _UUID_RE.match(cid.strip()):
+        return None
+    raw_ws = payload.get("workspaceUris")
+    ws_paths = (
+        tuple(item.strip() for item in raw_ws if isinstance(item, str) and item.strip())
+        if isinstance(raw_ws, list)
+        else ()
+    )
+    role = _clean_agent_name(_unquote_tool_arg_str(tool_args.get("Role")))
+    return SpawnedChild(conversation_id=cid.strip(), agent_name=role, workspace_paths=ws_paths)
+
+
+def _merge_spawned_child(
+    children: dict[str, SpawnedChild],
+    child: SpawnedChild,
+    *,
+    parent_conversation_id: str | None,
+) -> None:
+    if parent_conversation_id and child.conversation_id == parent_conversation_id:
+        return
+    prev = children.get(child.conversation_id)
+    if prev is None:
+        children[child.conversation_id] = child
+        return
+    children[child.conversation_id] = SpawnedChild(
+        conversation_id=child.conversation_id,
+        agent_name=prev.agent_name or child.agent_name,
+        workspace_paths=prev.workspace_paths or child.workspace_paths,
+    )
 
 
 def _is_user_denied_step(obj: dict[str, object]) -> bool:
@@ -249,15 +383,40 @@ def infer_source_app(transcript_path: Path) -> str:
     return "antigravity"
 
 
+def _record_spawned_child(
+    content: object,
+    pending_calls: list[tuple[str, dict[str, object]]],
+    generic_offset: int,
+    spawned: dict[str, SpawnedChild],
+    *,
+    parent_conversation_id: str | None,
+) -> None:
+    if not isinstance(content, str) or generic_offset >= len(pending_calls):
+        return
+    call_name, call_args = pending_calls[generic_offset]
+    child: SpawnedChild | None = None
+    if call_name == "swarm":
+        child = _extract_swarm_child(content, call_args)
+    elif call_name == "invoke_subagent":
+        child = _extract_subagent_child(content, call_args)
+    if child is not None:
+        _merge_spawned_child(spawned, child, parent_conversation_id=parent_conversation_id)
+
+
 def _read_raw_steps(
     transcript_path: Path,
     fallback_iso: str,
-) -> tuple[list[_RawStep], str | None, str | None, str | None, int]:
+    *,
+    conversation_id: str | None = None,
+) -> tuple[list[_RawStep], str | None, str | None, str | None, int, tuple[SpawnedChild, ...]]:
     raw_steps: list[_RawStep] = []
     first_prompt: str | None = None
     first_seen: str | None = None
     last_seen: str | None = None
     bad_lines = 0
+    spawned: dict[str, SpawnedChild] = {}
+    pending_calls: list[tuple[str, dict[str, object]]] = []
+    generic_offset = 0
 
     with transcript_path.open("r", encoding="utf-8", errors="replace") as handle:
         for line_no, raw_line in enumerate(handle):
@@ -284,6 +443,22 @@ def _read_raw_steps(
             if first_prompt is None and step_type == "USER_INPUT" and isinstance(obj.get("content"), str):
                 first_prompt = clean_prompt_preview(str(obj["content"]))
 
+            if step_type == "PLANNER_RESPONSE":
+                pending_calls = _extract_pending_tool_calls(obj.get("tool_calls"))
+                generic_offset = 0
+            elif step_type == "GENERIC":
+                _record_spawned_child(
+                    obj.get("content"),
+                    pending_calls,
+                    generic_offset,
+                    spawned,
+                    parent_conversation_id=conversation_id,
+                )
+                generic_offset += 1
+            else:
+                pending_calls = []
+                generic_offset = 0
+
             has_tokens = any(key in obj and obj[key] is not None for key in _TOKEN_KEYS)
             raw_step = obj.get("step_index")
             step_index = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else line_no
@@ -307,15 +482,19 @@ def _read_raw_steps(
                     has_heavy_media=_step_has_heavy_media(obj.get("media")),
                 ),
             )
-    return raw_steps, first_prompt, first_seen, last_seen, bad_lines
+    return raw_steps, first_prompt, first_seen, last_seen, bad_lines, tuple(spawned.values())
 
 
 def parse_transcript_file(transcript_path: Path, *, conversation_id: str | None = None) -> ParsedTranscript:
-    """Parse token-bearing steps, timings, and first-prompt preview from a `transcript.jsonl` file."""
+    """Parse token-bearing steps, timings, and fallback metadata from a `transcript.jsonl` file."""
     conv_id = conversation_id or infer_conversation_id(transcript_path)
     stat = transcript_path.stat()
     fallback_iso = format_utc_iso(datetime.fromtimestamp(stat.st_mtime, tz=UTC))
-    raw_steps, first_prompt, first_seen, last_seen, bad_lines = _read_raw_steps(transcript_path, fallback_iso)
+    raw_steps, first_prompt, first_seen, last_seen, bad_lines, spawned_children = _read_raw_steps(
+        transcript_path,
+        fallback_iso,
+        conversation_id=conv_id,
+    )
 
     invocations: list[InvocationRecord] = []
     last_step_is_open_planner = False
@@ -364,4 +543,5 @@ def parse_transcript_file(transcript_path: Path, *, conversation_id: str | None 
         last_seen_at=last_seen,
         bad_lines=bad_lines,
         last_step_is_open_planner=last_step_is_open_planner,
+        spawned_children=spawned_children,
     )

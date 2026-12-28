@@ -34,6 +34,7 @@ from agy_tokens.transcript import (
     MAX_SANE_MODEL_SECONDS,
     InvocationRecord,
     ParsedTranscript,
+    SpawnedChild,
     clean_prompt_preview,
     infer_conversation_id,
     infer_source_app,
@@ -120,6 +121,32 @@ def _apply_stop_timing(
     return parsed.invocations
 
 
+def _apply_spawned_children(
+    conn: sqlite3.Connection,
+    *,
+    parent_conversation_id: str,
+    root_conversation_id: str,
+    source_app: str,
+    children: Sequence[SpawnedChild],
+) -> None:
+    for child in children:
+        if child.conversation_id == parent_conversation_id:
+            continue
+        norm_ws = tuple(dict.fromkeys(normalize_fs_path(p) for p in child.workspace_paths if p and p.strip()))
+        upsert_conversation(
+            conn,
+            ConversationUpsert(
+                conversation_id=child.conversation_id,
+                root_conversation_id=root_conversation_id,
+                parent_conversation_id=parent_conversation_id,
+                title=child.agent_name,
+                title_source="agent_name" if child.agent_name else None,
+                workspace_paths=norm_ws,
+                source_app=source_app,
+            ),
+        )
+
+
 def sync_single_transcript(
     config: AppConfig,
     *,
@@ -183,6 +210,13 @@ def sync_single_transcript(
             )
             invocations = _apply_stop_timing(parsed, stop_completed_at)
             inserted, updated = upsert_invocations(conn, invocations)
+            _apply_spawned_children(
+                conn,
+                parent_conversation_id=conv_id,
+                root_conversation_id=effective_root,
+                source_app=source_app,
+                children=parsed.spawned_children,
+            )
             inherit_subagent_projects(conn)
             upsert_sync_state(
                 conn,
@@ -226,6 +260,7 @@ def _fetch_api_metadata(
     *,
     force: bool,
     existing_convs: set[str],
+    unenriched_convs: set[str],
     prev_states: dict[str, SyncFileState],
 ) -> dict[str, ApiConversationMeta]:
     if api_client is None:
@@ -235,7 +270,7 @@ def _fetch_api_metadata(
         cid = infer_conversation_id(tpath)
         if cid in api_by_id:
             continue
-        if not force and cid in existing_convs and str(tpath) in prev_states:
+        if not force and cid not in unenriched_convs and cid in existing_convs and str(tpath) in prev_states:
             continue
         fetched = api_client.get_conversation(cid)
         if fetched is not None:
@@ -311,11 +346,12 @@ def _sync_transcript_entry(
     project_name = _resolve_project_name(project_id, projects)
     title, title_source = _resolve_title(api_meta, parsed, None)
 
+    effective_root = api_meta.root_conversation_id if api_meta is not None else conv_id
     upsert_conversation(
         conn,
         ConversationUpsert(
             conversation_id=conv_id,
-            root_conversation_id=api_meta.root_conversation_id if api_meta is not None else conv_id,
+            root_conversation_id=effective_root,
             parent_conversation_id=api_meta.parent_conversation_id if api_meta is not None else None,
             project_id=project_id,
             project_name=project_name,
@@ -329,6 +365,13 @@ def _sync_transcript_entry(
         ),
     )
     ins, upd = upsert_invocations(conn, parsed.invocations)
+    _apply_spawned_children(
+        conn,
+        parent_conversation_id=conv_id,
+        root_conversation_id=effective_root,
+        source_app=source_app,
+        children=parsed.spawned_children,
+    )
     upsert_sync_state(
         conn,
         SyncFileState(
@@ -353,11 +396,21 @@ def sync_all(config: AppConfig, *, force: bool = False, use_api: bool = True) ->
         existing_convs: set[str] = {
             row["conversation_id"] for row in conn.execute("SELECT conversation_id FROM conversations")
         }
+        unenriched_convs: set[str] = {
+            row["conversation_id"]
+            for row in conn.execute(
+                """
+                SELECT conversation_id FROM conversations
+                WHERE project_id IS NULL OR (is_subagent = 1 AND parent_conversation_id IS NULL)
+                """,
+            )
+        }
         api_by_id = _fetch_api_metadata(
             api_client,
             transcripts,
             force=force,
             existing_convs=existing_convs,
+            unenriched_convs=unenriched_convs,
             prev_states=prev_states,
         )
 

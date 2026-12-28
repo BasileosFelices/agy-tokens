@@ -13,7 +13,6 @@ from typing import Literal
 
 from agy_tokens.db import (
     QUOTA_EXHAUSTED_EPS,
-    QUOTA_RESET_FULL_THRESHOLD,
     QuotaPollStatus,
     RemoteSyncStatus,
     has_heavy_media_column,
@@ -31,6 +30,7 @@ from agy_tokens.time_utils import local_date_bounds_to_utc, parse_utc_timestamp,
 UNKNOWN_PROJECT_ID = "__unknown__"
 UNKNOWN_PROJECT_NAME = "(unknown)"
 _MIN_USED_FRACTION_FOR_ESTIMATE = 0.05
+_QUOTA_EXACT_FULL_THRESHOLD = 0.999
 MIN_OUTPUT_TOKENS_FOR_SPEED = 500
 
 SortOrder = Literal["total", "recent", "output", "uncached", "time"]
@@ -1632,7 +1632,7 @@ def _find_unscheduled_reset_boundary(
     group_inv_timestamps: Sequence[str],
 ) -> str:
     """Choose the split boundary in `(prev_sampled_at, curr_sampled_at]` for an unscheduled reset jump."""
-    if curr_remaining_fraction >= QUOTA_RESET_FULL_THRESHOLD:
+    if curr_remaining_fraction >= _QUOTA_EXACT_FULL_THRESHOLD:
         return curr_sampled_at
 
     in_gap = [ts for ts in group_inv_timestamps if prev_sampled_at < ts <= curr_sampled_at]

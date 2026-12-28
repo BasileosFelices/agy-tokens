@@ -314,3 +314,94 @@ def test_parse_transcript_flags_only_video_and_audio_as_heavy_media(tmp_path: Pa
     assert len(parsed.invocations) == 2
     assert parsed.invocations[0].has_heavy_media is False
     assert parsed.invocations[1].has_heavy_media is True
+
+
+def test_parse_transcript_extracts_spawned_children_and_ignores_other_tools(tmp_path: Path) -> None:
+    parent_id = "00000000-0000-0000-0000-000000000001"
+    swarm_id = "11111111-1111-1111-1111-111111111111"
+    truncated_swarm_id = "22222222-2222-2222-2222-222222222222"
+    sub_id = "33333333-3333-3333-3333-333333333333"
+    decoy_id = "44444444-4444-4444-4444-444444444444"
+
+    tpath = tmp_path / parent_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tpath.parent.mkdir(parents=True)
+    lines = [
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-26T20:00:00Z",
+            "model": "gemini-4-neon-xhigh",
+            "input_tokens": 100,
+            "cache_read_tokens": 0,
+            "output_tokens": 50,
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": '"cat log"'}},
+                {"name": "swarm", "args": {"action": '"add"', "name": '"arg-fallback"'}},
+                {"name": "swarm", "args": {"action": '"add"', "name": '"trunc-worker"'}},
+                {"name": "invoke_subagent", "args": {"Role": '"Frontend Reviewer"'}},
+                {"name": "swarm", "args": {"action": '"add"', "name": '"self"'}},
+            ],
+        },
+        # offset 0: run_command echoing swarm & invoke_subagent snippets must be ignored.
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "created_at": "2026-12-26T20:00:01Z",
+            "content": (
+                json.dumps({"status": "added", "name": "decoy", "conversation_id": decoy_id})
+                + "\nCreated the following subagent:\n"
+                + json.dumps({"conversationId": decoy_id})
+            ),
+        },
+        # offset 1: valid swarm JSON (prefers response name over arg).
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "created_at": "2026-12-26T20:00:02Z",
+            "content": (
+                "Created At: 2026-12-26T21:00:02+01:00\nCompleted At: 2026-12-26T21:00:03+01:00\n"
+                + json.dumps({"status": "added", "name": "auditor", "conversation_id": swarm_id, "open_board": "..."})
+            ),
+        },
+        # offset 2: truncated swarm JSON falls back to regex extraction.
+        {
+            "step_index": 4,
+            "type": "GENERIC",
+            "created_at": "2026-12-26T20:00:02Z",
+            "content": (
+                '{"status":"added","name":"writer-1","conversation_id":"' + truncated_swarm_id + '","note":"cut off...'
+            ),
+        },
+        # offset 3: invoke_subagent JSON extracts conversationId, Role, and workspaceUris.
+        {
+            "step_index": 5,
+            "type": "GENERIC",
+            "created_at": "2026-12-26T20:00:02Z",
+            "content": (
+                "Created the following subagent:\n"
+                + json.dumps(
+                    {
+                        "conversationId": sub_id,
+                        "logAbsoluteUri": f"file:///tmp/{sub_id}/transcript.jsonl",
+                        "workspaceUris": ["file:///tmp/my-repo"],
+                    },
+                )
+                + "\nThe subagent will send you a message."
+            ),
+        },
+        # offset 4: self-reference is ignored.
+        {
+            "step_index": 6,
+            "type": "GENERIC",
+            "created_at": "2026-12-26T20:00:02Z",
+            "content": json.dumps({"status": "added", "name": "self", "conversation_id": parent_id}),
+        },
+    ]
+    tpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    parsed = parse_transcript_file(tpath, conversation_id=parent_id)
+    assert [(c.conversation_id, c.agent_name, c.workspace_paths) for c in parsed.spawned_children] == [
+        (swarm_id, "auditor", ()),
+        (truncated_swarm_id, "writer-1", ()),
+        (sub_id, "Frontend Reviewer", ("file:///tmp/my-repo",)),
+    ]

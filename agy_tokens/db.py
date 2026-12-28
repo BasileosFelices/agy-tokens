@@ -22,8 +22,8 @@ QUOTA_RESET_MATCH_TOLERANCE_SECONDS = 60
 QUOTA_SNAPSHOT_MIN_DELTA = 0.0005
 QUOTA_EXHAUSTED_EPS = 0.001
 QUOTA_RESET_JUMP_MIN_DELTA = 0.05
-QUOTA_RESET_FULL_THRESHOLD = 0.999
-QUOTA_RESET_FULL_JUMP_MIN_DELTA = 0.02
+QUOTA_RESET_FULL_THRESHOLD = 0.985
+QUOTA_RESET_FULL_JUMP_MIN_DELTA = 0.025
 DEFAULT_QUOTA_LEASE_SECONDS = 60
 _QUOTA_COOLDOWN_KEY = "quota_refresh_cooldown_until"
 _QUOTA_WORKER_LEASE_KEY = "quota_worker_active_until"
@@ -33,11 +33,13 @@ _FIVE_HOUR_WINDOW = timedelta(hours=5)
 
 _TITLE_PRIORITY: dict[str | None, int] = {
     None: 0,
-    "hook": 1,
-    "transcript": 2,
-    "api_summary": 3,
-    "api_title": 4,
+    "agent_name": 1,
+    "hook": 2,
+    "transcript": 3,
+    "api_summary": 4,
+    "api_title": 5,
 }
+_MAX_HIERARCHY_HOPS = 10
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -632,8 +634,35 @@ def upsert_invocations(conn: sqlite3.Connection, records: Sequence[InvocationRec
     return (inserted, updated)
 
 
+def _propagate_subagent_roots(conn: sqlite3.Connection) -> None:
+    """Resolve multi-hop `parent_conversation_id` chains so descendants point to the top-level root."""
+    for _ in range(_MAX_HIERARCHY_HOPS):
+        cursor = conn.execute(
+            """
+            UPDATE conversations
+            SET
+                root_conversation_id = (
+                    SELECT p.root_conversation_id FROM conversations p
+                    WHERE p.conversation_id = conversations.parent_conversation_id
+                ),
+                is_subagent = 1
+            WHERE parent_conversation_id IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM conversations p
+                  WHERE p.conversation_id = conversations.parent_conversation_id
+                    AND p.root_conversation_id != p.conversation_id
+                    AND p.root_conversation_id != conversations.root_conversation_id
+                    AND p.root_conversation_id != conversations.conversation_id
+              )
+            """,
+        )
+        if cursor.rowcount == 0:
+            break
+
+
 def inherit_subagent_projects(conn: sqlite3.Connection) -> None:
-    """Propagate root conversation's project onto subagents lacking a real project."""
+    """Resolve multi-hop subagent roots and propagate root conversation's project onto subagents."""
+    _propagate_subagent_roots(conn)
     conn.execute(
         """
         UPDATE conversations
